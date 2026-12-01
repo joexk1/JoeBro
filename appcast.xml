@@ -3,12 +3,15 @@
     <channel>
         <title>JoeBro</title>
         <item>
-            <title>1.6.0</title>
-            <pubDate>Sun, 22 Nov 2026 17:04:03 +0100</pubDate>
-            <sparkle:version>9</sparkle:version>
-            <sparkle:shortVersionString>1.6.0</sparkle:shortVersionString>
+            <title>1.7.0</title>
+            <pubDate>Tue, 01 Dec 2026 16:50:33 +0100</pubDate>
+            <sparkle:version>10</sparkle:version>
+            <sparkle:shortVersionString>1.7.0</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/joexk1/joebro/releases/download/v1.6.0/JoeBro-1.6.0.dmg" length="9726796" type="application/octet-stream" sparkle:edSignature="7K1NIRYTjtfKAi91Oe40YRZvOAo52l/egrzugn6S9EaLK9iFm2daeYHCGhJs87huciom7XzXDY9f1FJXm35IAg=="/>
+            <enclosure url="https://github.com/joexk1/joebro/releases/download/v1.7.0/JoeBro-1.7.0.dmg" length="14721836" type="application/octet-stream" sparkle:edSignature="1QJ8rAuIheMfzwRnbaovM+F3Hb6oAsTWBEeR3HmZEGH3PvgqBSVS3yZz4dp0BQ8/3IQS6n+go5B7FYZXvM5ODA=="/>
+            <sparkle:deltas>
+                <enclosure url="https://github.com/joexk1/joebro/releases/download/v1.7.0/JoeBro10-8.delta" sparkle:deltaFrom="8" length="5342018" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="943248" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="TIUtKGe0wdPvyVTWZHuf74NTbrLDL/PbpFiA3Dvk7qefeb59//OUUiexQarkk9o/F1Vy2RalMCjVGBXcEhJyCQ=="/>
+            </sparkle:deltas>
         </item>
         <item>
             <title>1.5.0</title>
@@ -16,7 +19,7 @@
             <sparkle:version>8</sparkle:version>
             <sparkle:shortVersionString>1.5.0</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/joexk1/joebro/releases/download/v1.5.0/JoeBro-1.5.0.dmg" length="10704681" type="application/octet-stream" sparkle:edSignature="hgrLwUrAvLRv0nMqVH+5FRF4FkbnSOAzKAz54uSslnnBs8QIB7KDFfAh3ongGoq6hYxegeKY6CqHGEPS5B8dCQ=="/>
+            <enclosure url="https://github.com/joexk1/joebro/releases/download/v1.7.0/JoeBro-1.5.0.dmg" length="10704681" type="application/octet-stream" sparkle:edSignature="hgrLwUrAvLRv0nMqVH+5FRF4FkbnSOAzKAz54uSslnnBs8QIB7KDFfAh3ongGoq6hYxegeKY6CqHGEPS5B8dCQ=="/>
         </item>
         <item>
             <title>1.4.0</title>
