@@ -598,9 +598,12 @@ class ProactiveMixin:
                 records[rid] = dict(d, source="docs", id=rid)
         except Exception:
             pass
-        for extra in jb_ext.call("proactive_records", self, now):     # more sources an extension reads
-            if isinstance(extra, dict):
-                records.update(extra)
+        try:
+            for extra in jb_ext.call("proactive_records", self, now):     # more sources an extension reads
+                if isinstance(extra, dict):
+                    records.update(extra)
+        except Exception:
+            pass
         for r in self.store.rows("SELECT id,summary,dtstart FROM events ORDER BY dtstart DESC LIMIT 60"):
             rid = "cal:" + str(r["id"])
             records[rid] = {"source": "calendar", "id": rid, "title": str(r.get("summary") or ""), "text": str(r.get("dtstart") or ""),
@@ -614,8 +617,7 @@ class ProactiveMixin:
         account, msg_uid = self.split_mail_uid(uid)
         if not account:
             return ""
-        conn = self.imap_connect(account)
-        try:
+        def _op(conn):
             status, _ = conn.select("INBOX", readonly=True)
             if status != "OK":
                 return ""
@@ -625,11 +627,7 @@ class ProactiveMixin:
             raw = b"".join(item[1] for item in rows if isinstance(item, tuple))
             body, _html, _att = self.extract_email_body(_email.message_from_bytes(raw, policy=_policy.default))
             return body or ""
-        finally:
-            try:
-                conn.logout()
-            except Exception:
-                pass
+        return self._imap_run(account, _op) if hasattr(self, "_imap_run") else ""
 
     def proactive_pass(self, force=False):
         mode = self.proactive_mode()

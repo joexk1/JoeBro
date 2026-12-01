@@ -11,6 +11,7 @@ the allowlist.
   python3 jb_janitor.py [--dry-run]   (acts on the default data folder)
 """
 import argparse, fnmatch, json, os, re, shutil, sqlite3, stat, sys, time
+from datetime import datetime, timezone
 from pathlib import Path
 
 DAY = 86400
@@ -178,6 +179,37 @@ class Janitor:
         for p in self._stale_entries(self.cfg["vision"], 30):
             self._rm(p, "vision cache untouched 30d")
 
+    def db_tables(self):
+        """Prune unbounded transient run/delivery log rows older than 30 days."""
+        db = Path(self.cfg["db"])
+        if not db.is_file() or db.is_symlink() or self.dry:
+            return
+        try:
+            with open(db, "rb") as f:
+                if f.read(16) != b"SQLite format 3\x00":
+                    return
+        except OSError:
+            return
+        cutoff_iso = datetime.fromtimestamp(self.now - 30 * DAY, tz=timezone.utc).isoformat()
+        try:
+            con = sqlite3.connect(str(db), timeout=30)
+            try:
+                for sql in (
+                    "DELETE FROM scheduled_runs WHERE finished_at <> '' AND finished_at < ?",
+                    "DELETE FROM personal_reply_jobs WHERE finished_at <> '' AND finished_at < ?",
+                    "DELETE FROM heartbeat_seen WHERE notified_at < ?",
+                    "DELETE FROM push_message_deliveries WHERE created_at < ?",
+                ):
+                    try:
+                        con.execute(sql, (cutoff_iso,))
+                    except sqlite3.Error:
+                        pass
+                con.commit()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            pass
+
     def vacuum(self, state):
         if self.now - state.get("last_vacuum", 0) < 30 * DAY:
             return
@@ -189,7 +221,8 @@ class Janitor:
             return
         before = db.stat().st_size
         try:
-            con = sqlite3.connect(str(db), timeout=60)
+            con = sqlite3.connect(str(db), timeout=60, isolation_level=None)
+            con.execute("PRAGMA busy_timeout=10000")
             con.execute("VACUUM")
             con.close()
         except sqlite3.Error as e:
@@ -203,6 +236,7 @@ class Janitor:
         self.artifacts()
         self.scratch()
         self.vision()
+        self.db_tables()
         try:
             import jb_ext
             jb_ext.call("janitor_run", self)       # an extension's own allowlisted cleanups

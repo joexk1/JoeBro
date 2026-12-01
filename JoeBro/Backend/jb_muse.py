@@ -26,7 +26,9 @@ DEFAULT_FILES = ("about-me", "preferences", "people", "projects", "routines")
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 _STOP = {"the", "and", "for", "with", "that", "this", "what", "can", "you", "are", "was", "has", "have",
          "his", "her", "its", "our", "your", "from", "into", "about", "when", "how", "who", "why", "not",
-         "please", "get", "does", "did", "will", "would", "could", "should", "just", "like", "need"}
+         "please", "get", "does", "did", "will", "would", "could", "should", "just", "like", "need",
+         "use", "used", "using", "app", "apps", "mac", "phone", "work", "working", "new", "time", "day",
+         "today", "code", "file", "files", "make", "made", "want", "also", "check", "look", "help"}
 _SECRET_RE = re.compile(r"(password|passwd|secret|token|api[_ -]?key|bearer|sk-[a-z0-9]|iban|sort code|"
                         r"account (number|no)|card number|cvv|pin code|\b\d{12,}\b)", re.I)
 _LOCK = threading.RLock()
@@ -255,7 +257,14 @@ class MuseMixin:
 
     def muse_context_block(self, message):
         try:
-            hits = [(n, l) for n, l in self.muse_retrieve(message) if n != ALWAYS_FILE]
+            q = _toks(message)
+            hits = []
+            for n, l in self.muse_retrieve(message):
+                if n == ALWAYS_FILE:
+                    continue
+                shared = q & _toks(l)
+                if len(shared) >= 2 or any(len(w) >= 6 for w in shared):
+                    hits.append((n, l))
         except Exception:
             return ""
         if not hits:

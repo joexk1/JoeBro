@@ -70,9 +70,14 @@ def save_location(body, geocode=reverse_place):
 
 def fetch_weather(lat, lon, hours=6, days=0, timeout=6):
     key = (round(lat, 2), round(lon, 2), hours, days)
-    hit = _WX.get(key)
-    if hit and hit[0] > time.time():
-        return hit[1]
+    now = time.time()
+    with _LOCK:
+        hit = _WX.get(key)
+        if hit and hit[0] > now:
+            return hit[1]
+        if len(_WX) > 64:
+            for k in [k for k, v in list(_WX.items()) if v[0] <= now]:
+                _WX.pop(k, None)
     q = {"latitude": lat, "longitude": lon, "timezone": "auto", "forecast_hours": max(1, min(hours, 48)),
          "current": "temperature_2m,apparent_temperature,weather_code,precipitation,wind_speed_10m",
          "hourly": "temperature_2m,precipitation_probability,precipitation,weather_code"}
@@ -80,7 +85,8 @@ def fetch_weather(lat, lon, hours=6, days=0, timeout=6):
         q.update(forecast_days=max(1, min(days, 7)),
                  daily="weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max")
     d = _get("https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode(q), timeout)
-    _WX[key] = (time.time() + WX_TTL, d)
+    with _LOCK:
+        _WX[key] = (time.time() + WX_TTL, d)
     return d
 
 
@@ -118,10 +124,38 @@ def rain_soon(d, hours=2):
     return None
 
 
-def now_line(timeout=3):
+_WX_REFRESHING = set()
+
+
+def now_line(timeout=1.5):
     loc = load_location()
     if not loc:
         return ""
+    key = (round(loc["lat"], 2), round(loc["lon"], 2), 2, 0)
+    now = time.time()
+    with _LOCK:
+        hit = _WX.get(key)
+    if hit and hit[0] <= now:
+        # Serve recent stale weather (<2h) immediately and refresh in background so
+        # chat turns never block 3s waiting on open-meteo!
+        with _LOCK:
+            should_bg = key not in _WX_REFRESHING
+            if should_bg:
+                _WX_REFRESHING.add(key)
+        if should_bg:
+            def _bg():
+                try:
+                    fetch_weather(loc["lat"], loc["lon"], 2, 0, timeout=5)
+                except Exception:
+                    pass
+                finally:
+                    with _LOCK:
+                        _WX_REFRESHING.discard(key)
+            threading.Thread(target=_bg, daemon=True).start()
+        if now - hit[0] < 7200:
+            c = (hit[1] or {}).get("current") or {}
+            if c.get("temperature_2m") is not None:
+                return "Now: %s, %s°C, %s" % (loc.get("place") or "current location", round(c["temperature_2m"]), _cond(c.get("weather_code")))
     try:
         c = fetch_weather(loc["lat"], loc["lon"], 2, 0, timeout).get("current") or {}
         return "Now: %s, %s°C, %s" % (loc.get("place") or "current location", round(c["temperature_2m"]), _cond(c.get("weather_code")))

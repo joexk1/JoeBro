@@ -159,25 +159,38 @@ class FilesMixin:
         return target
 
     def _bridge_write_bytes(self, bridge, host, path, data):
-        """Write a real binary file atomically on the device, retaining a backup."""
-        script = "import os,base64,tempfile,shutil,time,hashlib\np=" + repr(path) + "\nraw=base64.b64decode(" + repr(base64.b64encode(data).decode()) + ")\n" + """fd,tmp=tempfile.mkstemp(prefix='.joebro-',dir=os.path.dirname(p))
-try:
- with os.fdopen(fd,'wb') as out:
-  out.write(raw); out.flush(); os.fsync(out.fileno())
- if os.path.exists(p):
-  shutil.copymode(p,tmp)
-  backups=os.path.join(os.path.dirname(p),'.joebro-backups')
-  os.makedirs(backups,exist_ok=True)
-  tag=hashlib.sha256(p.encode()).hexdigest()[:20]+'-'
-  shutil.copy2(p,os.path.join(backups,tag+str(time.time_ns())+'.bak'))
-  old=sorted(n for n in os.listdir(backups) if n.startswith(tag))
-  for name in old[:-5]: os.unlink(os.path.join(backups,name))
- os.replace(tmp,p)
-finally:
- if os.path.exists(tmp): os.unlink(tmp)
-"""
+        """Write a real binary file atomically on the device, retaining a backup,
+        without blowing OS ARG_MAX on large base64 payloads."""
         url, token = bridge
-        result = bridge_call(url, token, "/v1/exec", {"command": "python3 -c " + shlex.quote(script)})
+        b64 = base64.b64encode(data).decode("ascii")
+        b64_tmp = path + f".jb-b64-{os.urandom(6).hex()}.tmp"
+        w = bridge_call(url, token, "/v1/write_file", {"path": b64_tmp, "content": b64}, timeout=60)
+        if w is None or w.get("error"):
+            raise ValueError(f"write {path} @ {host}: " + ((w or {}).get("error") or "bridge unreachable").strip())
+        script = (
+            "import os,base64,tempfile,shutil,time,hashlib\n"
+            f"p={repr(path)}\nb64_p={repr(b64_tmp)}\n"
+            "try:\n"
+            " raw=base64.b64decode(open(b64_p,'rb').read())\n"
+            " fd,tmp=tempfile.mkstemp(prefix='.joebro-',dir=os.path.dirname(p) or '.')\n"
+            " try:\n"
+            "  with os.fdopen(fd,'wb') as out:\n"
+            "   out.write(raw); out.flush(); os.fsync(out.fileno())\n"
+            "  if os.path.exists(p):\n"
+            "   shutil.copymode(p,tmp)\n"
+            "   backups=os.path.join(os.path.dirname(p) or '.','.joebro-backups')\n"
+            "   os.makedirs(backups,exist_ok=True)\n"
+            "   tag=hashlib.sha256(p.encode()).hexdigest()[:20]+'-'\n"
+            "   shutil.copy2(p,os.path.join(backups,tag+str(time.time_ns())+'.bak'))\n"
+            "   old=sorted(n for n in os.listdir(backups) if n.startswith(tag))\n"
+            "   for name in old[:-5]: os.unlink(os.path.join(backups,name))\n"
+            "  os.replace(tmp,p)\n"
+            " finally:\n"
+            "  if os.path.exists(tmp): os.unlink(tmp)\n"
+            "finally:\n"
+            " if os.path.exists(b64_p): os.unlink(b64_p)\n"
+        )
+        result = bridge_call(url, token, "/v1/exec", {"command": "python3 -c " + shlex.quote(script)}, timeout=60)
         if result is None or result.get("exit_code") != 0:
             raise ValueError(f"write {path} @ {host}: " + ((result or {}).get("stderr") or "bridge unreachable").strip())
 
@@ -189,23 +202,78 @@ finally:
         self._bridge_write_bytes(bridge, host, path,
                                  text_to_apkg(text, os.path.splitext(os.path.basename(path))[0]))
 
-    def _remote_tool(self, bridge, host, name, body, form):
+    def _remote_tool(self, bridge, host, name, body, form, params=None):
         """Run a file/bash tool on a remote device via its bridge agent."""
         url, token = bridge
         wd = self._remote_workdir(form)
-        if name in ("bash", "python", "list_files"):
+        fields = dict(params) if isinstance(params, dict) else self.parse_tool_fields(body)
+        if name in ("bash", "python", "list_files", "glob_files", "grep_files"):
+            timeout = 130
             if name == "bash":
-                cmd = body
+                cmd = str(fields.get("command") or body or "")
+                timeout = max(5, min(600, int(fields.get("timeout") or 120))) + 10
             elif name == "python":
-                cmd = "python3 - <<'JBPY_EOF'\n" + (body or "") + "\nJBPY_EOF"
+                code = str(fields.get("code") or body or "")
+                cmd = "python3 - <<'JBPY_EOF'\n" + code + "\nJBPY_EOF"
+                timeout = max(5, min(600, int(fields.get("timeout") or 120))) + 10
+            elif name == "glob_files":
+                pat = str(fields.get("pattern") or "**/*")
+                sub = str(fields.get("path") or "").strip()
+                max_r = max(1, min(500, int(fields.get("max_results") or 200)))
+                target = self._remote_path(form, sub) if sub else (wd or ".")
+                py = (
+                    "import pathlib,fnmatch\n"
+                    f"root=pathlib.Path({repr(target)})\npat={repr(pat)}\n"
+                    "skip={'.git','node_modules','__pycache__','target','.venv','.build'}\n"
+                    "out=[]\n"
+                    "for p in sorted(root.rglob('*')):\n"
+                    " rel=p.relative_to(root).as_posix()\n"
+                    " if any(part in skip for part in p.relative_to(root).parts): continue\n"
+                    " if p.is_file() and (fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(p.name, pat)):\n"
+                    "  out.append(rel)\n"
+                    f"  if len(out)>={max_r}: break\n"
+                    "print('\\n'.join(out) or '(no matching files)')\n"
+                )
+                cmd = "python3 -c " + shlex.quote(py)
+            elif name == "grep_files":
+                pat = str(fields.get("pattern") or "")
+                if not pat:
+                    raise ValueError("grep_files requires pattern")
+                sub = str(fields.get("path") or "").strip()
+                gpat = str(fields.get("glob") or "").strip()
+                cs = fields.get("case_sensitive", True) is not False
+                max_r = max(1, min(300, int(fields.get("max_results") or 100)))
+                target = self._remote_path(form, sub) if sub else (wd or ".")
+                py = (
+                    "import pathlib,re,fnmatch\n"
+                    f"root=pathlib.Path({repr(target)})\n"
+                    f"rx=re.compile({repr(pat)}, 0 if {bool(cs)} else re.I)\n"
+                    f"gpat={repr(gpat)}\n"
+                    "skip={'.git','node_modules','__pycache__','target','.venv','.build'}\n"
+                    "files=[root] if root.is_file() else sorted(root.rglob('*'))\n"
+                    "out=[]\n"
+                    "for p in files:\n"
+                    " if not p.is_file(): continue\n"
+                    " rel=p.name if root.is_file() else p.relative_to(root).as_posix()\n"
+                    " if not root.is_file() and any(part in skip for part in p.relative_to(root).parts): continue\n"
+                    " if gpat and not (fnmatch.fnmatch(rel,gpat) or fnmatch.fnmatch(p.name,gpat)): continue\n"
+                    " try:\n"
+                    "  if p.stat().st_size>2_000_000: continue\n"
+                    "  txt=p.read_text('utf-8','replace')\n"
+                    " except OSError: continue\n"
+                    " for idx,ln in enumerate(txt.splitlines(),1):\n"
+                    "  if rx.search(ln):\n"
+                    "   out.append(f'{rel}:{idx}: {ln[:300]}')\n"
+                    f"   if len(out)>={max_r}: break\n"
+                    f" if len(out)>={max_r}: break\n"
+                    "print('\\n'.join(out) or 'No matches found.')\n"
+                )
+                cmd = "python3 -c " + shlex.quote(py)
             else:
-                # list_files: honour the sub-folder path (one level, folders marked /)
-                rel = (self.parse_tool_fields(body).get("path") or "").strip()
+                rel = str(fields.get("path") or "").strip()
                 target = self._remote_path(form, rel) if rel else (wd or ".")
                 cmd = "ls -1Ap " + shlex.quote(target)
-            # bash/python tools may run a genuinely long command — keep a long timeout here only.
-            return self._bridge_exec_output(host, bridge_call(url, token, "/v1/exec", {"command": cmd, "cwd": wd}, timeout=130))
-        fields = self.parse_tool_fields(body)
+            return self._bridge_exec_output(host, bridge_call(url, token, "/v1/exec", {"command": cmd, "cwd": wd}, timeout=timeout))
         rel = (fields.get("path") or fields.get("title") or "").strip()
         if not rel and name == "edit_document":
             rel = ((self.open_doc_context(form or {}) or {}).get("path") or "").strip()

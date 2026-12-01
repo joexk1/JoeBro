@@ -88,8 +88,10 @@ class AssistantMixin:
         # mode only governs file access (default: the safe sandbox).
         pmode = (row.get("permission_mode") or "sandbox").strip() or "sandbox"
         f = {"session": tsid, "message": prompt, "endpoint_id": ep, "model": model,
-             "permission_mode": pmode, "max_tokens": "4096", "allow_web_search": "true", "thinking": "false",
+             "permission_mode": pmode, "max_tokens": "16384", "allow_web_search": "true",
              "_scheduled_task": True}
+        if personal:
+            f["thinking"] = "false"
         f["mode"] = "agent"   # forced last — cannot be overridden
         if personal:
             f["phone_tools"] = "true"     # the phone toolset (weather, reminders, agents...)
@@ -155,16 +157,13 @@ class AssistantMixin:
         overlaps we stop here with zero cost and inject nothing; (2) a fast-model
         gate then confirms which candidates truly apply before anything is
         injected, so marginal keyword overlap no longer pollutes the context."""
-        rows = self.store.rows("select * from skills where status != 'archived'")
+        rows = self.store.rows("select * from skills where coalesce(status, 'active') = 'active'")
         if not rows:
             return "", []
         words = {w for w in re.findall(r"[a-z0-9]+", (message or "").lower())
                  if len(w) > 3 and w not in self._SKILL_STOPWORDS}
         if not words:
             return "", []
-        # Per-skill curated word sets, plus document frequency across the library:
-        # a word in many skills (design, image, project) is weak signal; one in
-        # just a couple is distinctive enough to match on its own.
         sig = {}
         df = {}
         for r in rows:
@@ -182,47 +181,36 @@ class AssistantMixin:
             if not hits:
                 continue
             name_hit = bool(words & name_words)
-            # A distinctive word = rare in the library AND a substantial token, so
-            # a common short verb that's merely rare here (write, reply) doesn't
-            # count, but a real noun (discord, tiktok, exhibition) does.
             rare_hit = any(df.get(w, 0) <= 2 and len(w) >= 6 for w in hits)
-            # Qualify on real signal: 2+ matching words, a hit on the skill's own
-            # name, or a single DISTINCTIVE word. A lone generic word still won't.
             if len(hits) >= 2 or name_hit or rare_hit:
                 rank = len(hits) + (2 if name_hit else 0) + (1 if rare_hit else 0)
                 scored.append((rank, len(hits), r))
         if not scored:
             return "", []
         scored.sort(key=lambda t: t[0], reverse=True)
-        candidates = [r for _, _, r in scored[:6]]      # recall set (cap for the gate)
+        candidates = [r for _, _, r in scored[:6]]
         cand_hits = {r["id"]: nh for _, nh, r in scored[:6]}
 
-        # PRECISION GATE — a fast model confirms which candidates DIRECTLY apply.
-        # Only reached because the keyword filter already found plausible matches,
-        # so most turns never pay for it. None = call failed → conservative
-        # fallback to the single top keyword match (not the old top-3 dump).
+        # Optional LLM router (opt-in only via `skill_llm_router` pref so chat start
+        # never pays a synchronous blocking LLM round-trip by default).
         f = f or {}
         endpoint_id = f.get("endpoint_id") or f.get("endpoint") or ""
         model = f.get("model") or ""
-        matched = self._skill_router(message, candidates, endpoint_id, model) if (endpoint_id and model) else None
-        if matched is None:
-            matched = candidates[:1]
+        if bool(self.pref("skill_llm_router")) is True and endpoint_id and model:
+            matched = self._skill_router(message, candidates, endpoint_id, model)
+            if matched is None:
+                matched = candidates[:1]
+        else:
+            matched = [r for rank, nh, r in scored[:3] if rank >= 3 or nh >= 2]
         matched = matched[:3]
         if not matched:
             return "", []
         for r in matched:
-            # Confidence climbs HARSH and incremental, and ONLY for skills the gate
-            # actually chose — so keyword-matched-but-rejected skills don't inflate
-            # and survive the audit. Based on distinct matching words (real efficacy).
             nhits = cand_hits.get(r["id"], 1)
             bump = min(8, 2 + nhits)
             new_conf = min(100, (r.get("confidence") if r.get("confidence") is not None else 60) + bump)
             self.store.exec("update skills set confidence=?, updated_at=? where id=?", (new_conf, now_iso(), r["id"]))
-        # 300 chars used to cut the average skill's procedure in half — the gate
-        # above already decided this skill applies, so sending a procedure the
-        # model can't finish reading is the worst of both. At most 3 skills reach
-        # here, so the ceiling is ~3.6k chars and only on turns that earned it.
-        lines = "\n".join(f"- {r.get('name')}: {(r.get('content') or '').strip()[:1200]}" for r in matched)
+        lines = "\n".join(f"- {r.get('name')}: {(r.get('content') or '').strip()[:4000]}" for r in matched)
         return ("Relevant saved skills you can apply to this request:\n" + lines,
                 [r.get("name") for r in matched if r.get("name")])
 
@@ -412,6 +400,9 @@ class AssistantMixin:
         if not (path or "").strip():
             raise ValueError("pass the folder to learn from")
         job = "learn_" + os.urandom(5).hex()
+        if len(_LEARN_JOBS) >= 50:
+            for k in [k for k, v in list(_LEARN_JOBS.items()) if v.get("status") != "running"][:25]:
+                _LEARN_JOBS.pop(k, None)
         _LEARN_JOBS[job] = {"status": "running", "detail": "Reading the sources…", "skills": []}
         threading.Thread(target=self._learn_skills_job, args=(job, path, device), daemon=True).start()
         return job
@@ -592,9 +583,24 @@ class AssistantMixin:
             ) or "- No sources found."
             report = None
             if endpoint_id and not self._research_cancelled(rid):
+                # Fetch full readable text from top sources concurrently so Deep Research
+                # synthesizes real page content rather than 1-line search snippets!
+                page_extracts = {}
+                if hasattr(self, "fetch_url_tool"):
+                    from concurrent.futures import ThreadPoolExecutor
+                    def _grab(r):
+                        try:
+                            return r["url"], self.fetch_url_tool("", params={"url": r["url"], "max_chars": 6000}, allow_outside=False)
+                        except Exception:
+                            return r["url"], ""
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        for u, body in pool.map(_grab, results[:6]):
+                            if body:
+                                page_extracts[u] = body
                 self._set_research_progress(rid, "Writing report", query)
                 src_text = "\n\n".join(
                     f"[{i}] {r['title']}\n{r['url']}\n{r.get('snippet', '')}"
+                    + (f"\n--- Extracted page text ---\n{page_extracts[r['url']]}" if page_extracts.get(r["url"]) else "")
                     for i, r in enumerate(results, 1)
                 ) or "(no sources retrieved)"
                 report = self._complete(
@@ -615,7 +621,7 @@ class AssistantMixin:
                     "Be thorough in coverage but tight in prose. Use ONLY the supplied sources; never fabricate.",
                     f"Research topic: {query}\n\nNumbered web sources:\n{src_text}\n\n"
                     "Write the complete, in-depth, bullet-driven report now.",
-                    max_tokens=8000,
+                    max_tokens=16000,
                 )
             if self._research_cancelled(rid):
                 self._close_research_run(rid, "cancelled")

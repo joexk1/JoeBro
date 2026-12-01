@@ -41,6 +41,18 @@ final class APIClient {
         return URLSession(configuration: cfg)
     }()
 
+    private let streamSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 300
+        cfg.timeoutIntervalForResource = 14400
+        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.httpCookieStorage = .shared
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.urlCache = nil
+        DemoMode.install(cfg)
+        return URLSession(configuration: cfg)
+    }()
+
     private func request(_ path: String, method: String = "GET") -> URLRequest {
         // appendingPathComponent percent-encodes "?" into the PATH (…/sessions%3Fdevice=…),
         // which the backend can't route — "Sessions: not found". Split off any query
@@ -641,7 +653,6 @@ final class APIClient {
             "mode": agentMode ? "agent" : "chat",
             "permission_mode": permissionMode,
         ]
-        fields.merge(memoryRetrievalFields(for: message)) { _, new in new }
         // A remote backend must know which device this is, so device tools run here.
         if !Flavor.deviceName.isEmpty { fields["device"] = Flavor.deviceName }
         if allowBash { fields["allow_bash"] = "true" }
@@ -653,7 +664,6 @@ final class APIClient {
         if let model, !model.isEmpty { fields["model"] = model }
         if let endpointID, !endpointID.isEmpty { fields["endpoint_id"] = endpointID }
         if let endpointURL, !endpointURL.isEmpty { fields["endpoint_url"] = endpointURL }
-        fields["max_tokens"] = "8192"
         if let effort { fields["effort"] = effort }
         if maxToolCalls > 0 { fields["max_tool_calls"] = String(maxToolCalls) }
         // Backend semantics: in agent mode the toggle enables the web_search TOOL;
@@ -661,7 +671,7 @@ final class APIClient {
         if useWeb {
             fields[agentMode ? "allow_web_search" : "use_web"] = "true"
         }
-        if let thinking { fields["thinking"] = thinking ? "true" : "false" }
+        if let thinking, !thinking { fields["thinking"] = "false" }
         if !attachmentIDs.isEmpty,
            let json = try? JSONSerialization.data(withJSONObject: attachmentIDs),
            let s = String(data: json, encoding: .utf8) {
@@ -669,7 +679,7 @@ final class APIClient {
         }
         req.httpBody = formEncode(fields)
 
-        let urlSession = self.session
+        let urlSession = self.streamSession
         return AsyncThrowingStream { continuation in
             let task = Task {
                 do {
@@ -687,8 +697,9 @@ final class APIClient {
                     var sawError = false
                     for try await line in bytes.lines {
                         if line.hasPrefix("event: error") { sawError = true; continue }
-                        guard line.hasPrefix("data: ") else { continue }
-                        let payload = String(line.dropFirst(6))
+                        guard line.hasPrefix("data:") else { continue }
+                        var payload = String(line.dropFirst(5))
+                        if payload.first == " " { payload.removeFirst() }
                         if payload == "[DONE]" {
                             continuation.yield(.done)
                             break
@@ -816,55 +827,6 @@ final class APIClient {
             }
             continuation.onTermination = { _ in task.cancel() }
         }
-    }
-
-    private func memoryRetrievalFields(for message: String) -> [String: String] {
-        let lower = message.lowercased()
-        let rawTokens = lower
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { !$0.isEmpty }
-        let explicitMemoryIntent = rawTokens.contains("memory")
-            || rawTokens.contains("memories")
-            || rawTokens.contains("remember")
-            || rawTokens.contains("remembered")
-            || lower.contains("about me")
-
-        let actionTokens: Set<String> = [
-            "add", "create", "schedule", "reschedule", "move", "update",
-            "delete", "remove", "send", "reply", "draft", "email",
-            "calendar", "event", "meeting", "note", "notes", "task", "todo",
-        ]
-        let actionToolIntent = rawTokens.contains { actionTokens.contains($0) }
-
-        let stopwords: Set<String> = [
-            "a", "an", "and", "are", "as", "at", "be", "by", "can", "could",
-            "do", "for", "from", "get", "give", "go", "help", "i", "in",
-            "is", "it", "me", "my", "of", "on", "or", "please", "put", "set",
-            "that", "the", "this", "to", "up", "want", "what", "when", "with",
-            "you", "add", "create", "make", "new",
-        ]
-        let queryTerms = rawTokens.filter { $0.count > 2 && !stopwords.contains($0) }
-
-        if (actionToolIntent && !explicitMemoryIntent) || queryTerms.count < 2 {
-            return [
-                "use_memory": "false",
-                "memory": "false",
-                "memory_mode": "off",
-                "memory_max_results": "0",
-            ]
-        }
-
-        var fields: [String: String] = [
-            "memory_mode": "strict",
-            "memory_strict": "true",
-            "memory_min_score": "0.72",
-            "memory_max_results": "3",
-        ]
-        if let data = try? JSONSerialization.data(withJSONObject: Array(queryTerms.prefix(8))),
-           let terms = String(data: data, encoding: .utf8) {
-            fields["memory_query_terms"] = terms
-        }
-        return fields
     }
 
     func stopStream(sessionID: String) async throws {

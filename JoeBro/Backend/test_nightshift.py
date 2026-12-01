@@ -124,7 +124,7 @@ class Run(Base):
         self.assertIn("task=" + t["id"], res["summary"])
         self.assertTrue(t["branch"].startswith("joebro/night/" + t["id"]))
         # never pushes: the agent's own push failed and the remote has only the first commit
-        log = open(os.path.join(self.h._night_dir(t["id"]), "agent.log")).read()
+        log = Path(self.h._night_dir(t["id"]), "agent.log").read_text()
         self.assertRegex(log, r"PUSH_EXIT=[1-9]")
         self.assertEqual(sh(self.remote, "git", "rev-list", "--all", "--count"), "1")
         self.assertEqual(sh(self.remote, "git", "branch", "--list").lstrip("* "), "main")
@@ -240,7 +240,7 @@ class Sessions(Base):
         self.assertIn("branch main", listing)
         out = h.start_coding_session_tool(json.dumps({"project": "proj", "prompt": "finish the retry logic", "resume": True}))
         self.assertIn("Resumed Claude Code", out)
-        args = json.load(open(rec))
+        args = json.loads(Path(rec).read_text())
         self.assertEqual(args[:2], ["new-session", "-d"])
         self.assertEqual(args[args.index("-c") + 1], self.repo)
         self.assertEqual(args[-4:], ["claude", "--resume", "sess-2", "finish the retry logic"])
@@ -252,7 +252,7 @@ class Sessions(Base):
         os.remove(rec)
         out = h.start_coding_session_tool({"resume": "code:mac:claude:sess-1", "session_id": "", "title": "x"})
         self.assertIn("Resumed Claude Code", out)
-        self.assertEqual(json.load(open(rec))[-2:], ["--resume", "sess-1"])   # no auto-prompt: resuming just reopens it
+        self.assertEqual(json.loads(Path(rec).read_text())[-2:], ["--resume", "sess-1"])   # no auto-prompt: resuming just reopens it
         self.assertIn("No recorded session", h.start_coding_session_tool({"resume": "code:mac:claude:nope"}))
         self.assertIn("start_coding_session", WRITE_SIDE_EFFECT_TOOLS)              # hidden from read-only chats
 
@@ -301,7 +301,7 @@ class SendToSession(Base):
         h.store.exec("UPDATE coding_agents SET status='ended' WHERE id='code:pc:claude:s2'")
         out = h.send_to_coding_session_tool({"id": "code:pc:claude:s2", "text": "carry on"})
         self.assertIn("Resumed Claude Code", out)
-        self.assertEqual(json.load(open(self.rec))[-4:], ["claude", "--resume", "s2", "carry on"])
+        self.assertEqual(json.loads(Path(self.rec).read_text())[-4:], ["claude", "--resume", "s2", "carry on"])
         self.assertIn("No recorded session", h.send_to_coding_session_tool({"id": "nope", "text": "hi"}))
 
     def test_resume_is_pinned_to_the_sessions_computer_and_waits_for_its_node(self):

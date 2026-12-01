@@ -25,7 +25,13 @@ TASK_LOCKS_GUARD = threading.Lock()
 
 def task_lock(task_id):
     with TASK_LOCKS_GUARD:
-        return TASK_LOCKS.setdefault(task_id, threading.Lock())
+        lk = TASK_LOCKS.get(task_id)
+        if lk is None:
+            if len(TASK_LOCKS) > 256:
+                for k in [k for k, v in list(TASK_LOCKS.items()) if not v.locked()][:128]:
+                    TASK_LOCKS.pop(k, None)
+            lk = TASK_LOCKS[task_id] = threading.Lock()
+        return lk
 
 
 def ensure_tables(store):
@@ -140,9 +146,12 @@ class PersonalUpdatesMixin:
 def personal_reply_loop(server):
     from joebro_backend import Handler
     import types
-    h=Handler.__new__(Handler);h.server=types.SimpleNamespace(store=server.store)
     ensure_tables(server.store)
     while True:
-        try: h.process_personal_reply()
-        except Exception: traceback.print_exc()
+        try:
+            h = Handler.__new__(Handler)
+            h.server = types.SimpleNamespace(store=server.store)
+            h.process_personal_reply()
+        except Exception:
+            traceback.print_exc()
         time.sleep(2)

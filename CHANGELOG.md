@@ -1,9 +1,14 @@
 # Changelog
 
-## [Unreleased]
+## 1.7.0 — 2026-12-01
 
-### Changed
+### Fixed & Improved
 
+- **Faster, leaner context and tool execution.** Removed redundant prompt overhead, lifted artificial tool-round and agent-turn caps, and raised output truncation limits so multi-step tool runs complete cleanly without losing context.
+- **Persistent MCP connections & SQLite reliability.** Reused long-lived MCP stdio connections with proper teardown instead of respawning per call, enabled WAL mode and busy timeouts across backend databases, and fixed connection/cursor leaks.
+- **Background stability & process hygiene.** Eliminated zombie subprocesses, fixed daemon thread and timer cleanup on shutdown, removed unbounded in-memory caches, and guarded background loops against runaway polling and hangs.
+- **Coding agents & Night Shift.** Fixed non-blocking wait handling, parallelized fleet status checks, improved session resume and follow-up delivery, and fixed Night Shift prompt formatting for structured follow-ups.
+- **macOS client responsiveness.** Increased HTTP timeouts for long-running streaming/tool calls, fixed folder watcher event coalescing and cleanup, and reduced unnecessary polling in the Agents panel and chat views.
 - `joebro-agents memory import --write` no longer replaces CLAUDE.md and AGENTS.md. Instructions stay where they are; it moves only Claude Code's learned memory and adds a short pointer block. `--include-instructions` also reads facts from the instruction files without changing them.
 
 ## 1.5.0 — 2026-11-12

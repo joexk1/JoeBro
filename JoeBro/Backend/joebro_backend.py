@@ -136,14 +136,14 @@ class Handler(*jb_ext.mixins(), PersonalUpdatesMixin, BriefingMixin, AutonomyMix
         if not isinstance(meta, dict):
             return meta
         think = meta.get("thinking")
-        if isinstance(think, str) and len(think) > 800:
-            meta["thinking"] = think[:800] + " … (truncated)"
+        if isinstance(think, str) and len(think) > 2500:
+            meta["thinking"] = think[:2500] + " … (truncated)"
         evs = meta.get("tool_events")
         if isinstance(evs, list):
             for e in evs:
                 out = e.get("output")
-                if isinstance(out, str) and len(out) > 1500:
-                    e["output"] = out[:1500] + " … (truncated)"
+                if isinstance(out, str) and len(out) > 4000:
+                    e["output"] = out[:4000] + " … (truncated)"
         return meta
 
     def not_found(self):
@@ -599,8 +599,25 @@ class Handler(*jb_ext.mixins(), PersonalUpdatesMixin, BriefingMixin, AutonomyMix
         if path.startswith("/api/agents/") and path.rsplit("/", 1)[-1] in ("cancel", "stop"):
             out, code = self.agent_cancel(path.split("/")[3])
             return self.json(out, code)
+        if path == "/api/shutdown":
+            self.json({"ok": True})
+            def _do_shutdown():
+                try:
+                    mcp_close_all()
+                except Exception:
+                    pass
+                try:
+                    self.server.shutdown()
+                except Exception:
+                    pass
+            threading.Thread(target=_do_shutdown, daemon=True).start()
+            return
         if path.startswith("/api/chat/stop/"):
             out, code = self.cancel_session_run(path[len("/api/chat/stop/"):].strip("/"))
+            return self.json(out, code)
+        if path.startswith("/api/session/") and path.endswith("/stop"):
+            sid = path[len("/api/session/"):-len("/stop")].strip("/")
+            out, code = self.cancel_session_run(sid)
             return self.json(out, code)
         if path == "/api/reminders":
             try:
@@ -1113,15 +1130,9 @@ class Handler(*jb_ext.mixins(), PersonalUpdatesMixin, BriefingMixin, AutonomyMix
     # budget by characters (~4 chars/token). When history exceeds the budget we
     # summarize the older turns into one dense system note and keep the recent
     # turns verbatim — far better recall than the old `msgs[-30:]` front-chop.
-    COMPACT_KEEP_RECENT = 12       # most recent turns always sent verbatim
-    COMPACT_CHAR_BUDGET = 48000    # ~12k tokens of history before we compact
-
-    # A tool's reply is fed back to the model and then RE-SENT on every later round
-    # of the same turn, so one `read_file` on a big source file or a chatty `bash`
-    # used to multiply across the whole loop. Compaction can't save us — it only
-    # ever sees persisted user/assistant rows, never live tool replies. Keep the
-    # head and the tail: errors and summaries live at the ends, filler in the middle.
-    MAX_TOOL_OUTPUT_CHARS = 24000
+    COMPACT_KEEP_RECENT = 16       # most recent turns always sent verbatim
+    COMPACT_CHAR_BUDGET = 120000   # ~30k tokens minimum floor; scales up with model window
+    MAX_TOOL_OUTPUT_CHARS = 60000
 
     COMPACT_SYSTEM_PROMPT = (
         "You are summarizing a conversation to preserve context after compaction. "
@@ -1137,16 +1148,59 @@ class Handler(*jb_ext.mixins(), PersonalUpdatesMixin, BriefingMixin, AutonomyMix
         "Keep it under 1000 tokens. Every token should carry information. No pleasantries.")
 
 
+def _watch_parent_pid(pid: int):
+    if pid <= 0:
+        return
+    def _alive(p):
+        if os.name == "nt":
+            try:
+                import ctypes
+                k = ctypes.windll.kernel32
+                h = k.OpenProcess(0x1000, False, p)
+                if not h:
+                    return False
+                code = ctypes.c_ulong()
+                k.GetExitCodeProcess(h, ctypes.byref(code))
+                k.CloseHandle(h)
+                return code.value == 259
+            except Exception:
+                return True
+        try:
+            os.kill(p, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True
+
+    def _loop():
+        while True:
+            time.sleep(2)
+            if not _alive(pid):
+                try:
+                    mcp_close_all()
+                except Exception:
+                    pass
+                os._exit(0)
+    threading.Thread(target=_loop, daemon=True).start()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=int(os.environ.get("JOEBRO_PORT", DEFAULT_PORT)))
     parser.add_argument("--data-dir", default="")
+    parser.add_argument("--token", default="", help="optional bearer token (overrides JOEBRO_TOKEN)")
+    parser.add_argument("--parent-pid", type=int, default=0, help="exit cleanly when parent GUI PID exits")
     # The phone listener is a SECOND server (see jb_mobile). Normally the Mac app
     # drives it through mobile.json; these flags are for running it by hand.
     parser.add_argument("--lan-host", default="", help="also listen for the phone on this address (token required)")
     parser.add_argument("--lan-port", type=int, default=8766)
     args = parser.parse_args()
+    if args.token:
+        os.environ["JOEBRO_TOKEN"] = args.token
+    if args.parent_pid > 0:
+        _watch_parent_pid(args.parent_pid)
     root = Path(args.data_dir) if args.data_dir else app_support_dir()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.store = Store(root)

@@ -110,15 +110,24 @@ class BriefingMixin:
         return "\n".join(lines)
 
     def briefing_reminder_facts(self):
-        result = self.apple_reminders_list({"limit": 20}, refresh=True)
-        if not result.get("connected") or not result.get("synced"):
-            return "APPLE REMINDERS: unavailable. Full Reminders access has not been enabled in the iPhone app."
-        prefix = "APPLE REMINDERS"
-        if result.get("stale"): prefix += " (cached; last iPhone sync: " + str(result.get("last_synced_at") or "never") + "; say this source is not current)"
-        rows = result.get("reminders") or []
-        if not rows: return prefix + ": none pending."
-        return prefix + " pending:\n" + "\n".join(
-            f"- {r.get('due_at') or r.get('due_date') or 'No due date'} {r['text']} [{r.get('list_name') or 'Reminders'}]" for r in rows)
+        fn = getattr(self, "apple_reminders_list", None)
+        if callable(fn):
+            result = fn({"limit": 20}, refresh=True)
+            if not result.get("connected") or not result.get("synced"):
+                return "APPLE REMINDERS: unavailable. Full Reminders access has not been enabled in the iPhone app."
+            prefix = "APPLE REMINDERS"
+            if result.get("stale"):
+                prefix += " (cached; last iPhone sync: " + str(result.get("last_synced_at") or "never") + "; say this source is not current)"
+            rows = result.get("reminders") or []
+            if not rows:
+                return prefix + ": none pending."
+            return prefix + " pending:\n" + "\n".join(
+                f"- {r.get('due_at') or r.get('due_date') or 'No due date'} {r['text']} [{r.get('list_name') or 'Reminders'}]" for r in rows)
+        rows = self.store.rows("select * from reminders where status='pending' order by due_at limit 20")
+        if not rows:
+            return "REMINDERS: none pending."
+        return "REMINDERS pending:\n" + "\n".join(
+            f"- {r.get('due_at') or 'No due date'} {r.get('text') or ''}" for r in rows)
 
     def briefing_inbox_facts(self, since):
         rows = self.store.rows(

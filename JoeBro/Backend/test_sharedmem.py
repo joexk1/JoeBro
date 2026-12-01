@@ -180,11 +180,11 @@ class Memory(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(repo, ".joebro")))        # not without opting in
         os.makedirs(os.path.join(repo, ".joebro", "memory"))
         f, _ = sm.remember(s, k, "Run database migrations with make migrate.")
-        md = open(os.path.join(repo, ".joebro", "memory", "MEMORY.md")).read()
+        md = Path(repo, ".joebro", "memory", "MEMORY.md").read_text()
         self.assertIn("make migrate", md)
         sm.archive(s, f["id"], "wrong"); sm.write_mirror(s, k)
-        self.assertIn("make migrate", open(os.path.join(repo, ".joebro", "memory", "ARCHIVE.md")).read())
-        self.assertNotIn("make migrate", open(os.path.join(repo, ".joebro", "memory", "MEMORY.md")).read())
+        self.assertIn("make migrate", Path(repo, ".joebro", "memory", "ARCHIVE.md").read_text())
+        self.assertNotIn("make migrate", Path(repo, ".joebro", "memory", "MEMORY.md").read_text())
 
     def test_session_records_keep_the_last_n_and_stay_out_of_the_brief(self):
         s = store()

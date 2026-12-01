@@ -264,7 +264,8 @@ final class AppStore {
         activeChatPoller?.cancel()
         activeChatPoller = Task {
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(4))
+                let waitSeconds = NSApp?.isActive == false ? 15 : 4
+                try? await Task.sleep(for: .seconds(waitSeconds))
                 if Task.isCancelled { break }
                 // Keep the sidebar live: new/renamed chats (e.g. ones the Telegram
                 // bot creates) show up within a tick instead of on next launch.
@@ -419,6 +420,12 @@ final class AppStore {
         if let cur = selectedSessionID {
             editorStateBySession[cur] = EditorSnapshot(
                 openDocs: openDocs, activeDocID: activeDocID, editorVisible: editorVisible)
+            if editorStateBySession.count > 12 {
+                for k in editorStateBySession.keys where k != cur && k != id {
+                    editorStateBySession.removeValue(forKey: k)
+                    if editorStateBySession.count <= 12 { break }
+                }
+            }
         }
         selectedSessionID = id
         isStreaming = id.map { workingSessions.contains($0) } ?? false
@@ -629,6 +636,7 @@ final class AppStore {
             do { try await api.deleteSession(id) }
             catch { loadError = "Delete: " + error.localizedDescription; return }
             sessions.removeAll { $0.id == id }
+            editorStateBySession.removeValue(forKey: id)
             if selectedSessionID == id { newChat() }
         }
     }
@@ -638,6 +646,7 @@ final class AppStore {
             do { try await api.archiveSession(id) }
             catch { loadError = "Archive: " + error.localizedDescription; return }
             sessions.removeAll { $0.id == id }
+            editorStateBySession.removeValue(forKey: id)
             if selectedSessionID == id { newChat() }
         }
     }

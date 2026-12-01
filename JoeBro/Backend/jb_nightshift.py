@@ -236,7 +236,7 @@ class NightShiftMixin:
         if "repo" in f:
             f["repo"] = os.path.abspath(os.path.expanduser(str(f["repo"]).strip()))
         if "prompt" in f:
-            f["prompt"] = str(f["prompt"]).strip()[:8000]
+            f["prompt"] = str(f["prompt"]).strip()[:32000]
         if "permission" in f and f["permission"] not in worker.PERMISSIONS:
             raise ValueError("permission is ask, edits or full")
         if "agent" in f and f["agent"] not in ("any",) + tuple(worker.COMMANDS):
@@ -389,11 +389,15 @@ class NightShiftMixin:
 
     def _night_prompt(self, r, branch):
         text = r["prompt"]
-        followups = json.loads(r["followups"] or "[]")
+        raw_fu = r.get("followups")
+        followups = raw_fu if isinstance(raw_fu, list) else json.loads(raw_fu or "[]")
         if followups:
-            prev = (json.loads(r["result"] or "{}").get("summary") or "")[:600]
-            text += "\n\nEarlier work on this (branch %s): %s\nFollow-up from the user: %s" % (
-                branch, prev or "(none)", followups[-1]["text"])
+            raw_res = r.get("result")
+            res_dict = raw_res if isinstance(raw_res, dict) else json.loads(raw_res or "{}")
+            prev = (res_dict.get("summary") or "")[:3000]
+            all_fu = "\n\n".join(str(x.get("text") or "") for x in followups if isinstance(x, dict) and x.get("text"))
+            text += "\n\nEarlier work on this (branch %s): %s\nFollow-up from the user:\n%s" % (
+                branch, prev or "(none)", all_fu)
         return text + (
             "\n\n--- JoeBro Night Shift ---\n"
             "Unattended run in a git worktree on branch %s. Work only in this folder, commit locally, never push or touch other branches.%s\n"
@@ -419,7 +423,9 @@ class NightShiftMixin:
                 r = self.night_task(tid)
                 if not worker.installed(agent, self._night_commands()):
                     raise ValueError("%s is not installed on this computer" % worker.NAMES.get(agent, agent))
-                argv = worker.agent_argv(agent, self._night_prompt(r, r["branch"]), r["model"], r["budget_usd"], self._night_commands())
+                argv = worker.agent_argv(
+                    agent, self._night_prompt(r, r["branch"]), r["model"], r["budget_usd"],
+                    self._night_commands(), resume_id=r["resume_id"], permission=r.get("permission") or "")
                 os.makedirs(self._night_dir(tid), exist_ok=True)
                 run = worker.run_agent(argv, r["worktree"], r["max_minutes"], dict(worker.no_push_env(), JOEBRO_NIGHT_TASK=tid), stop,
                                        log_path=os.path.join(self._night_dir(tid), "agent.log"))
@@ -615,7 +621,7 @@ class NightShiftMixin:
             return {"ok": True, "task": self.night_out(self.night_task(tid)), "parked": True,
                     "detail": "Waiting for %s to carry it out on its next pass." % r["runner"][5:]}
         if decision == "followup":
-            text = str(body.get("text") or "").strip()[:4000]
+            text = str(body.get("text") or "").strip()[:16000]
             if not text:
                 raise ValueError("a follow-up needs text")
             followups = json.loads(r["followups"] or "[]") + [{"text": text, "at": _iso(time.time())}]

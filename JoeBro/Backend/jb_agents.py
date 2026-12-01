@@ -275,6 +275,8 @@ class AgentsMixin:
             except Exception:
                 pass
         for s in sessions:
+            with _PERMISSION_GUARD:
+                _SESSION_ALLOW.pop(s, None)
             self.store.exec("delete from sessions where id=?", (s,))
             self.store.exec("delete from messages where session_id=?", (s,))
             self.store.exec("delete from prefs where key=?", ("compact_" + s,))
@@ -373,8 +375,8 @@ class AgentsMixin:
                 if full:
                     out["sources"] = research["sources"]
         out["result_chars"] = len(result)
-        out["result"] = result if full else result[:400]
-        out["result_truncated"] = (not full) and len(result) > 400
+        out["result"] = result if full else result[:1200]
+        out["result_truncated"] = (not full) and len(result) > 1200
         return out
 
     def agent_rows(self, kind="", status="", limit=100):

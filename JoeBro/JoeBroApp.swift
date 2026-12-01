@@ -4,6 +4,7 @@ import Foundation
 final class LocalBackend {
     static let shared = LocalBackend()
     private var process: Process?
+    private var terminateObserver: NSObjectProtocol?
     private let port = 8765
     private let logURL = FileManager.default.temporaryDirectory.appendingPathComponent("joebro-backend-launch.log")
 
@@ -32,32 +33,52 @@ final class LocalBackend {
         }
         let p = Process()
         p.executableURL = python
-        p.arguments = [script.path, "--host", "127.0.0.1", "--port", String(port)]
+        p.arguments = [
+            script.path, "--host", "127.0.0.1", "--port", String(port),
+            "--parent-pid", String(ProcessInfo.processInfo.processIdentifier),
+        ]
         var env = ProcessInfo.processInfo.environment
         env["PYTHONUNBUFFERED"] = "1"
         p.environment = env
         FileManager.default.createFile(atPath: logURL.path, contents: nil)
-        p.standardOutput = try? FileHandle(forWritingTo: logURL)
-        p.standardError = p.standardOutput
+        let logFH = try? FileHandle(forWritingTo: logURL)
+        p.standardOutput = logFH
+        p.standardError = logFH
         do {
             try p.run()
+            try? logFH?.close()
             process = p
             log("Started backend pid \(p.processIdentifier) with \(python.path) from \(script.path)")
         } catch {
+            try? logFH?.close()
             log("Could not start JoeBro backend: \(error.localizedDescription)")
         }
-        // The backend dies with the app — orphaned children outlive their
-        // parent on macOS unless terminated explicitly.
-        NotificationCenter.default.addObserver(
-            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
-        ) { _ in
-            LocalBackend.shared.stop()
+        if terminateObserver == nil {
+            terminateObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+            ) { _ in
+                LocalBackend.shared.stop()
+            }
         }
     }
 
     func stop() {
-        process?.terminate()
+        guard let proc = process else { return }
         process = nil
+        var req = URLRequest(url: url.appendingPathComponent("api/shutdown"))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 1.0
+        BackendToken.authorize(&req)
+        let sem = DispatchSemaphore(value: 0)
+        URLSession.shared.dataTask(with: req) { _, _, _ in sem.signal() }.resume()
+        _ = sem.wait(timeout: .now() + 0.8)
+        if proc.isRunning {
+            proc.terminate()
+            let pid = proc.processIdentifier
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) {
+                if proc.isRunning { kill(pid, SIGKILL) }
+            }
+        }
     }
 
     private func backendScriptURL() -> URL? {

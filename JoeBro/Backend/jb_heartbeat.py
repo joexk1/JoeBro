@@ -148,12 +148,14 @@ class HeartbeatMixin:
 
     # ---- gating --------------------------------------------------------------
 
-    def bg_backoff_minutes(self, base=30):
-        empty = int(self.pref("bg_empty_runs") or 0)
+    def bg_backoff_minutes(self, base=30, prefix="heartbeat"):
+        key = (prefix + "_empty_runs") if prefix else "bg_empty_runs"
+        empty = int(self.pref(key) or 0)
         return max(int(base), BACKOFF_MINUTES[min(empty, len(BACKOFF_MINUTES) - 1)])
 
-    def bg_note_run(self, spoke):
-        self.set_pref("bg_empty_runs", 0 if spoke else int(self.pref("bg_empty_runs") or 0) + 1)
+    def bg_note_run(self, spoke, prefix="heartbeat"):
+        key = (prefix + "_empty_runs") if prefix else "bg_empty_runs"
+        self.set_pref(key, 0 if spoke else int(self.pref(key) or 0) + 1)
 
     def bg_gate(self, prefix, base_minutes, force=False):
         """None if a run may go ahead, else the reason it may not."""
@@ -169,7 +171,7 @@ class HeartbeatMixin:
         if last:
             try:
                 gap = datetime.now().astimezone() - datetime.fromisoformat(str(last).replace("Z", "+00:00"))
-                if gap.total_seconds() < self.bg_backoff_minutes(base_minutes) * 60:
+                if gap.total_seconds() < self.bg_backoff_minutes(base_minutes, prefix=prefix) * 60:
                     return "not due"
             except ValueError:
                 pass
@@ -209,8 +211,14 @@ class HeartbeatMixin:
                                      "start_iso": str(r.get("dtstart") or "")})
             if len(data["calendar"]) >= 30:
                 break
-        for r in self.store.rows("select * from reminders where status='pending' order by due_at limit 30"):
-            data["reminders"].append({"id": r["id"], "title": _clean(r.get("text"), 120), "text": str(r.get("due_at") or ""), "start_iso": str(r.get("due_at") or "")})
+        ext_rem = jb_ext.first("list_reminders", self, {"limit": 30})
+        if isinstance(ext_rem, dict) and isinstance(ext_rem.get("reminders"), list):
+            for r in ext_rem["reminders"][:30]:
+                due = str(r.get("due_at") or r.get("due_date") or "")
+                data["reminders"].append({"id": str(r.get("id") or r.get("text") or ""), "title": _clean(r.get("text"), 120), "text": due, "start_iso": due})
+        else:
+            for r in self.store.rows("select * from reminders where status='pending' order by due_at limit 30"):
+                data["reminders"].append({"id": r["id"], "title": _clean(r.get("text"), 120), "text": str(r.get("due_at") or ""), "start_iso": str(r.get("due_at") or "")})
         for r in self.store.rows("select id, ref_id, title, result, finished_at from agents where kind='task' "
                                  "and ref_id like 'ptask\\_%' escape '\\' and status='done' and coalesce(result,'')!='' "
                                  "order by datetime(finished_at) desc limit 10"):
@@ -413,11 +421,11 @@ class HeartbeatMixin:
         self.set_pref("pulse_last_run", now_iso())
         data = self.bg_important(self.bg_collect(self.bg_now(), fresh=force))
         if not data:                               # nothing worth a ping: no model call
-            self.bg_note_run(False)
+            self.bg_note_run(False, prefix="pulse")
             return {"ok": True, "ran": True, "spoke": False, "llm_calls": 0, "reason": "nothing important"}
         h = digest(data)
         if h == self.pref("pulse_last_hash"):      # even a manual run: unchanged data costs nothing
-            self.bg_note_run(False)
+            self.bg_note_run(False, prefix="pulse")
             return {"ok": True, "ran": True, "spoke": False, "llm_calls": 0, "reason": "nothing new"}
         self.set_pref("pulse_last_hash", h)
         seen = self._pulse_recent_reports()
@@ -429,15 +437,15 @@ class HeartbeatMixin:
         text = (self.bg_complete(PULSE_SYSTEM, user) or "").strip()
         calls = self.bg_usage()["n"] - before
         if is_nothing(text) or _on(self.pref("personal_automation_paused")):
-            self.bg_note_run(False)
+            self.bg_note_run(False, prefix="pulse")
             return {"ok": True, "ran": True, "spoke": False, "llm_calls": calls}
         cats = {i.get("category", "") for items in data.values() for i in items}
         if not self.bg_may_ping(text, next((c for c in cats if c in jb_importance.ACTIONABLE), "")):
-            self.bg_note_run(False)
+            self.bg_note_run(False, prefix="pulse")
             return {"ok": True, "ran": True, "spoke": False, "llm_calls": calls, "reason": "held back"}
         self.set_pref("pulse_last_spoke", now_iso())
         if not self.chat_kind("pulse"):                 # otherwise notify() writes it; posting too sent it twice
             self.phone_post(text[:1500], "pulse", title="Pulse")
         self.notify(text[:1500], title="Pulse", kind="pulse", source="pulse", session=PHONE_SESSION_ID)
-        self.bg_note_run(True)
+        self.bg_note_run(True, prefix="pulse")
         return {"ok": True, "ran": True, "spoke": True, "message": text, "llm_calls": calls}

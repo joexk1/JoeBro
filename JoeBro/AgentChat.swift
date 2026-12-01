@@ -356,9 +356,9 @@ struct AgentChatThread: View {
     }
 
     private func isCurrentModel(_ id: String) -> Bool {
-        let cur = activeModel.lowercased()
+        let cur = activeModel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !cur.isEmpty else { return false }
-        return cur == id.lowercased() || cur.contains(id.lowercased())
+        return cur == id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     private func switchModel(to model: String) async {
@@ -655,6 +655,8 @@ func sameMessage(_ feed: String, _ sent: String) -> Bool {
     func norm(_ s: String) -> String { handoverStripped(s).split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased() }
     let a = norm(feed), b = norm(sent)
     guard !a.isEmpty, !b.isEmpty else { return false }
+    if a == b { return true }
     let n = min(80, a.count, b.count)
-    return a.contains(b.prefix(n)) || b.hasPrefix(a.prefix(n))
+    guard n >= 24 else { return false }
+    return a.hasPrefix(b.prefix(n)) || b.hasPrefix(a.prefix(n))
 }

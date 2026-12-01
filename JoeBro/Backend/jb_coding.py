@@ -651,7 +651,7 @@ class CodingAgentsMixin:
             node = next((n for n in self.coding_nodes() if n["id"] == aid), {})
             return {"ok": True, "source": "hooks", "lines": node.get("detail") or []}
         r = self._agent_control("agent_get_screen", {"session_id": term["session_id"], "host": row["host"],
-                                                     "lines": max(10, min(int(lines or 60), 300)), "clear_ansi": True})
+                                                     "lines": max(10, min(int(lines or 60), 2000)), "clear_ansi": True})
         if r.get("error"):
             raise ValueError(str(r["error"])[:300])
         return {"ok": True, "source": "terminal", "screen": r.get("screen") or r.get("text") or r}
@@ -743,12 +743,17 @@ class CodingAgentsMixin:
             question = "Review your answers"
         return {"question": question[:400], "header": header[:120], "options": opts[:12], "numbered": numbered}
 
+    _PROMPT_CACHE = {}
+    _PROMPT_CACHE_LOCK = threading.Lock()
+
     def coding_prompt(self, aid, row=None):
-        """The menu the agent is showing right now (cached briefly: the apps poll the detail)."""
-        cache = self.__dict__.setdefault("_prompt_cache", {})
-        hit = cache.get(aid)
-        if hit and time.time() - hit[0] < 1.5:
-            return hit[1]
+        """The menu the agent is showing right now (cached briefly at module scope so
+        overlapping detail polls across devices share one terminal scrape)."""
+        now = time.time()
+        with self._PROMPT_CACHE_LOCK:
+            hit = self._PROMPT_CACHE.get(aid)
+            if hit and now - hit[0] < 3.0:
+                return hit[1]
         row = row or self._coding_row(aid)
         menu = None
         try:
@@ -758,7 +763,11 @@ class CodingAgentsMixin:
                 menu = self.parse_menu(r.get("screen") or r.get("text") or "")
         except Exception:
             menu = None
-        cache[aid] = (time.time(), menu)
+        with self._PROMPT_CACHE_LOCK:
+            if len(self._PROMPT_CACHE) > 128:
+                for k in [k for k, v in list(self._PROMPT_CACHE.items()) if now - v[0] > 10.0]:
+                    self._PROMPT_CACHE.pop(k, None)
+            self._PROMPT_CACHE[aid] = (time.time(), menu)
         return menu
 
     def coding_answer(self, aid, key=None, text=None):
@@ -769,7 +778,8 @@ class CodingAgentsMixin:
         term = self._coding_terminal(row)
         if not term:
             raise ValueError("this agent isn't in a controllable Kitty/tmux terminal")
-        self.__dict__.setdefault("_prompt_cache", {}).pop(aid, None)
+        with self._PROMPT_CACHE_LOCK:
+            self._PROMPT_CACHE.pop(aid, None)
         menu = self.coding_prompt(aid, row)
         if not menu:
             if text:      # no menu up: a plain reply
@@ -805,7 +815,8 @@ class CodingAgentsMixin:
             det.append("› ⟦answer⟧ " + said[:300])
             self.store.exec("UPDATE coding_agents SET detail_json=? WHERE id=?", (json.dumps(det[-200:], ensure_ascii=False), aid))
         time.sleep(0.7)
-        self.__dict__["_prompt_cache"].pop(aid, None)
+        with self._PROMPT_CACHE_LOCK:
+            self._PROMPT_CACHE.pop(aid, None)
         nxt = self.coding_prompt(aid, row)
         if not nxt and row["status"] == "waiting":
             # Answered: back to work (the agent's next hook confirms it).
@@ -1031,7 +1042,9 @@ def coding_loop(server):
                 jb_sharedmem.nightly(server.store)
             except Exception:
                 pass
-            if now - last_reconcile > 90 and server.store.one("SELECT 1 AS x FROM coding_agents WHERE status<>'ended' LIMIT 1"):
+            has_active = bool(server.store.one("SELECT 1 AS x FROM coding_agents WHERE status IN ('running','waiting') LIMIT 1"))
+            reconcile_gap = 90 if has_active else 300
+            if now - last_reconcile > reconcile_gap and server.store.one("SELECT 1 AS x FROM coding_agents WHERE status<>'ended' LIMIT 1"):
                 last_reconcile = now
                 try:
                     h.coding_reconcile_open()

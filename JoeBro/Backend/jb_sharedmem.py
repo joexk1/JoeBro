@@ -347,7 +347,8 @@ def search(store, key, query, limit=RECALL_LIMIT, include_archived=False, includ
         fw = _words(r["text"] + " " + r["topic"])
         hit = sum(1.0 if w in fw else (0.5 if any(w in f or f in w for f in fw if len(f) > 3 and len(w) > 3) else 0.0) for w in qw)
         if qw and hit:
-            scored.append((hit / len(qw) * (0.6 + 0.4 * effective(r, now)) * (1.0 if r["status"] == "active" else 0.6), r))
+            scope_boost = 1.35 if (key not in RESERVED and r["project"] == key) else 1.0
+            scored.append((hit / len(qw) * (0.6 + 0.4 * effective(r, now)) * (1.0 if r["status"] == "active" else 0.6) * scope_boost, r))
     scored.sort(key=lambda x: -x[0])
     out = []
     for score, r in scored[:max(1, min(int(limit or RECALL_LIMIT), 20))]:
@@ -383,11 +384,11 @@ def brief(store, key, budget=BRIEF_TOKENS):
     rank = lambda rows: sorted(rows, key=lambda r: (-r["pinned"], -effective(r, now)))
     pool = rank(_active(store, key))
     if key not in RESERVED:
-        pool += rank(_active(store, "global"))[:5]
+        pool += rank(_active(store, "global"))[:3]
     for r in pool:
         if effective(r, now) < ARCHIVE_BELOW and not r["pinned"]:
             continue
-        text = r["text"] if len(r["text"]) <= 200 else r["text"][:199] + "…"
+        text = r["text"]
         line = "- " + (("[%s] " % r["topic"]) if r["topic"] else "") + text
         if used + tokens(line) + 1 > budget:
             continue

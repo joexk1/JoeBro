@@ -199,12 +199,12 @@ struct AgentsPanel: View {
                             }
                             if let msgs = run.messages, !msgs.isEmpty {
                                 Text("Transcript").jbEyebrow().padding(.top, JB.s2)
-                                ForEach(Array(msgs.prefix(12).enumerated()), id: \.offset) { _, m in
+                                ForEach(Array(msgs.prefix(100).enumerated()), id: \.offset) { _, m in
                                     if m.role == "user" {
-                                        Text(m.content.prefix(600)).font(.jbBody).foregroundStyle(JB.ink)
+                                        Text(m.content.prefix(8000)).font(.jbBody).foregroundStyle(JB.ink)
                                             .textSelection(.enabled).jbCard(padding: JB.s3)
                                     } else {
-                                        Text(m.content.prefix(600)).font(.jbBody).foregroundStyle(JB.ink)
+                                        Text(m.content.prefix(8000)).font(.jbBody).foregroundStyle(JB.ink)
                                             .textSelection(.enabled)
                                     }
                                 }

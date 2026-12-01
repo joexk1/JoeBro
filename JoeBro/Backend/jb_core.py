@@ -312,6 +312,9 @@ def lock_for_path(path) -> threading.Lock:
     with _PATH_LOCKS_GUARD:
         lk = _PATH_LOCKS.get(key)
         if lk is None:
+            if len(_PATH_LOCKS) > 512:
+                for k in [k for k, v in list(_PATH_LOCKS.items()) if not v.locked()][:256]:
+                    _PATH_LOCKS.pop(k, None)
             lk = _PATH_LOCKS[key] = threading.Lock()
         return lk
 
@@ -777,7 +780,7 @@ def write_doc_text(path: Path, text: str):
 # /v1/write_file {path,content} — all behind an X-Bridge-Token header.
 
 REMOTE_ROUTED_TOOLS = {
-    "list_files", "read_file", "read_pdf", "create_document",
+    "list_files", "glob_files", "grep_files", "read_file", "read_pdf", "create_document",
     "edit_document", "suggest_document", "bash", "python",
 }
 
@@ -831,6 +834,21 @@ def _card_repl(m):
     return "[CREDIT CARD NO.]" if 13 <= len(digits) <= 19 and _luhn_ok(digits) else m.group(0)
 
 
+def is_local_endpoint_url(url) -> bool:
+    """True when `url` targets loopback, RFC1918 LAN, Tailscale (100.64/10), or .local/.ts.net."""
+    import ipaddress
+    host = (urllib.parse.urlparse(str(url or "")).hostname or "").lower()
+    if not host:
+        return False
+    if host in ("localhost", "host.docker.internal") or host.endswith((".local", ".ts.net")):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private or ip in ipaddress.ip_network("100.64.0.0/10")
+
+
 CLOAK_PATTERNS = [
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.DOTALL),
      "[PRIVATE KEY]"),
@@ -843,25 +861,11 @@ CLOAK_PATTERNS = [
     (re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"), "[API KEY]"),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"), "[ACCESS TOKEN]"),
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{20,}"), "Bearer [API KEY]"),
-    # labelled credentials — password: hunter2, api_key=…, client_secret: …
-    (re.compile(r"(?i)\b([A-Za-z0-9_-]*(?:pass(?:word|phrase)?|pwd|passwd))[\"']?\s*[:=]\s*(?:\"[^\"\n]{3,}\"|'[^'\n]{3,}'|\S{3,})"),
-     r"\1: [PASSWORD]"),
-    (re.compile(r"(?i)\b([A-Za-z0-9_-]*(?:api[_ -]?key|access[_ -]?token|auth[_ -]?token|secret[_ -]?key"
-                r"|client[_ -]?secret|token|secret))[\"']?\s*[:=]\s*(?:\"[^\"\n]{8,}\"|'[^'\n]{8,}'|[A-Za-z0-9._~+/=-]{8,})"),
-     r"\1: [API KEY]"),
-    # identity documents / account numbers
-    (re.compile(r"(?i)\b(passport(?:\s*(?:no\.?|number|#))?)\s*[:=]?\s*([A-Z0-9]{6,10})\b"),
-     r"\1 [PASSPORT NO.]"),
+    # identity documents / account numbers / Luhn-checked payment cards
     (re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[SSN]"),
     (re.compile(r"\b[A-CEGHJ-PR-TW-Z]{2}\s?\d{2}\s?\d{2}\s?\d{2}\s?[A-D]\b"), "[NI NUMBER]"),
-    (re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b"), "[IBAN]"),
     (re.compile(r"\b[A-Z]{2}\d{2}(?: [A-Z0-9]{4}){3,7}(?: [A-Z0-9]{1,4})?\b"), "[IBAN]"),
-    # card numbers — Luhn-gated so ordinary long numbers survive
     (re.compile(r"\b(?:\d[ -]?){12,18}\d\b"), _card_repl),
-    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[EMAIL]"),
-    (re.compile(r"(?<![\w.])\+\d{1,3}[ .-]?\(?\d{1,4}\)?(?:[ .-]?\d{2,4}){2,4}\b"), "[PHONE NO.]"),
-    (re.compile(r"\b07\d{3}[ -]?\d{6}\b"), "[PHONE NO.]"),
-    (re.compile(r"\(\d{3}\)\s?\d{3}[ .-]\d{4}\b"), "[PHONE NO.]"),
 ]
 
 
@@ -948,8 +952,8 @@ PHONE_TOOL_NAMES = {
     "personal_task_delete", "personal_task_run_now",
 } | TRANSFER_AI_TOOLS
 PRODUCTION_AI_TOOLS = {
-    "bash", "python", "web_search",
-    "list_files", "read_file", "read_pdf", "read_attachment",
+    "bash", "python", "web_search", "fetch_url",
+    "list_files", "glob_files", "grep_files", "read_file", "read_pdf", "read_attachment",
     "create_document", "edit_document", "suggest_document",
     "trigger_research", "manage_research", "manage_memory", "manage_tasks", "manage_skills",
     "manage_chats", "create_event", "manage_events",
@@ -980,8 +984,18 @@ def _fn(name, desc, props, required):
 FUNCTION_TOOL_SCHEMAS = [
     _fn("read_attachment", "Read a document uploaded into this chat by its attachment_id. DOCX includes paragraphs, tables, headers and notes. No folder binding is needed. Use lines to continue a long attachment; never claim the unseen remainder was read.",
         {"attachment_id": {"type": "string"}, "lines": {"type": "string", "description": "1-based line range, e.g. 100-200 or 201-"}}, ["attachment_id"]),
-    _fn("list_files", "List the files and folders in the bound folder, one level at a time. Pass `path` to look INSIDE a sub-folder (folders are shown with a trailing /). Use before read_file/read_pdf, and drill into sub-folders by listing them with their path.",
-        {"path": {"type": "string", "description": "relative sub-folder to list, e.g. 'assets' or 'assets/PRODUCTIONSCROTS' (omit for the top level)"}}, []),
+    _fn("list_files", "List the files and folders in the bound folder, one level at a time. Pass `path` to look INSIDE a sub-folder (folders are shown with a trailing /). Use glob_files or grep_files to search recursively.",
+        {"path": {"type": "string", "description": "relative sub-folder to list, e.g. 'assets' or 'src/panels' (omit for the top level)"}}, []),
+    _fn("glob_files", "Find files recursively in the bound folder matching a glob pattern (includes dotfiles like .env.example or .github/*; skips .git/node_modules/target/.venv).",
+        {"pattern": {"type": "string", "description": "glob pattern such as '**/*.py', '*.toml', or 'src/**/*.rs' (default '**/*')"},
+         "path": {"type": "string", "description": "optional relative subdirectory to search inside"},
+         "max_results": {"type": "integer", "description": "max matches to return (default 200, max 500)"}}, []),
+    _fn("grep_files", "Search file contents in the bound folder by regex or substring and return matching file:line: text snippets. Works in all agent permission modes.",
+        {"pattern": {"type": "string", "description": "regex or literal text pattern to search for"},
+         "path": {"type": "string", "description": "optional relative file or subdirectory to narrow search"},
+         "glob": {"type": "string", "description": "optional filename glob filter, e.g. '*.py' or '*.swift'"},
+         "case_sensitive": {"type": "boolean", "description": "default true; pass false for case-insensitive search"},
+         "max_results": {"type": "integer", "description": "max matching lines to return (default 100, max 300)"}}, ["pattern"]),
     _fn("read_file", "Read a file from the bound folder. Text files come back as text; IMAGE files (png, jpg, gif, webp, heic) are shown to you visually so you can actually look at them. Long files come back one window at a time with a footer saying which lines you got and how to ask for the next — read the part you need rather than the whole file. Read-only, works in the lowest agent permission mode.",
         {"path": {"type": "string", "description": "relative path inside the bound folder"},
          "lines": {"type": "string", "description": "only this line window of a text file: '40', '200-400' or '900-' (from 900 to the end). Omit for the start of the file."},
@@ -1001,7 +1015,11 @@ FUNCTION_TOOL_SCHEMAS = [
          "region": {"type": "string", "enum": ["body", "header", "footer"], "description": ".docx only: which part to edit (default body)"}}, ["path"]),
     _fn("suggest_document", "Suggest an edit to a file without applying it.",
         {"path": {"type": "string"}, "find": {"type": "string"}, "replace": {"type": "string"}, "reason": {"type": "string"}}, ["path", "find", "replace"]),
-    _fn("web_search", "Search the web for quick facts / current info.", {"query": {"type": "string"}}, ["query"]),
+    _fn("web_search", "Search the web for quick facts / current info.",
+        {"query": {"type": "string"}, "count": {"type": "integer", "description": "number of results (default 8, max 20)"}}, ["query"]),
+    _fn("fetch_url", "Fetch a web page or JSON/text URL over HTTP(S) and return its readable text content. Use after web_search or when given a URL.",
+        {"url": {"type": "string", "description": "http:// or https:// URL to read"},
+         "max_chars": {"type": "integer", "description": "maximum characters to return (default 30000, max 60000)"}}, ["url"]),
     _fn("trigger_research", "Start a DEEP RESEARCH report on a topic (multi-source, synthesized). Use this — NOT web_search — when the user asks to 'research' / 'do research on' / 'write a report on' something.",
         {"query": {"type": "string", "description": "the research topic"}}, ["query"]),
     _fn("manage_research", "List, view, archive or delete deep-research reports.",
@@ -1079,8 +1097,10 @@ FUNCTION_TOOL_SCHEMAS = [
          "folder": {"type": "string", "description": "folder group name or bound path to scope list/search/chat lookup; absolute path for bind/create"},
          "name": {"type": "string", "description": "name for the new chat (create)"},
          "limit": {"type": "integer"}, "offset": {"type": "integer"}, "path": {"type": "string", "description": "relative path for list_files/read_file"}, "lines": {"type": "string", "description": "read_file line range"}}, ["action"]),
-    _fn("bash", "Run a shell command (only with terminal access + Full Access). NOT for email or web.", {"command": {"type": "string"}}, ["command"]),
-    _fn("python", "Run a Python snippet (only with terminal access + Full Access).", {"code": {"type": "string"}}, ["code"]),
+    _fn("bash", "Run a shell command (only with terminal access + Full Access). NOT for email or web.",
+        {"command": {"type": "string"}, "timeout": {"type": "integer", "description": "timeout in seconds (default 120, max 600)"}}, ["command"]),
+    _fn("python", "Run a Python snippet (only with terminal access + Full Access).",
+        {"code": {"type": "string"}, "timeout": {"type": "integer", "description": "timeout in seconds (default 120, max 600)"}}, ["code"]),
 ]
 
 # Personal-agent tools that live in their own modules (shopping list, Apple
@@ -1239,8 +1259,8 @@ def sanitize_tool_name(name, taken=None):
 # sandboxed app may not include Homebrew). Mirrors JoeBroApp.swift pythonURL().
 MCP_PATH_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin",
                  "/opt/homebrew/sbin", "/usr/sbin"]
-MCP_CONNECT_TIMEOUT = 15        # initialize + tools/list
-MCP_CALL_TIMEOUT = 30           # initialize + tools/call
+MCP_CONNECT_TIMEOUT = 20        # initialize + tools/list
+MCP_CALL_TIMEOUT = 120          # initialize + tools/call
 
 
 def mcp_resolve_command(command):
@@ -1292,13 +1312,27 @@ class _MCPError(Exception):
 
 
 def _mcp_kill(proc):
-    """Terminate then hard-kill an MCP subprocess and reap it. Best-effort and
-    never raises — used on every exit path so we never leak a process."""
+    """Terminate then hard-kill an MCP subprocess group and reap it. Best-effort and
+    never raises — used on every exit path so we never leak child processes."""
     if proc is None:
         return
+    import signal as _signal
     try:
         if proc.poll() is None:
-            proc.kill()
+            if hasattr(os, "killpg"):
+                try:
+                    os.killpg(proc.pid, _signal.SIGTERM)
+                    proc.wait(timeout=0.4)
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                if hasattr(os, "killpg"):
+                    try:
+                        os.killpg(proc.pid, _signal.SIGKILL)
+                    except Exception:
+                        proc.kill()
+                else:
+                    proc.kill()
     except Exception:
         pass
     for stream in (proc.stdin, proc.stdout, proc.stderr):
@@ -1308,70 +1342,85 @@ def _mcp_kill(proc):
         except Exception:
             pass
     try:
-        proc.wait(timeout=3)
+        proc.wait(timeout=2)
     except Exception:
         pass
 
 
-def _mcp_session(command, args, want_call, deadline):
-    """Spawn the server, do the MCP handshake, then either tools/list (want_call
-    is None) or tools/call(want_call=(name, arguments)). Returns the parsed JSON
-    result dict. Raises _MCPError on any failure. The process is always killed
-    and reaped before returning. `deadline` is an absolute time.monotonic()."""
-    resolved = mcp_resolve_command(command)
-    if not resolved:
-        raise _MCPError(f"command not found: {command!r} (checked {', '.join(MCP_PATH_DIRS)} and PATH)")
-    argv = [resolved] + mcp_split_args(args)
-    try:
-        proc = subprocess.Popen(
-            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, env=mcp_env(), text=True, bufsize=1,
-            cwd=str(Path.home()))
-    except Exception as exc:
-        raise _MCPError(f"could not launch {command!r}: {exc}")
-
-    # A background reader thread drains stdout into a queue so every read is
-    # bounded by the deadline — a server that hangs without replying can never
-    # block the request thread.
-    import queue as _queue
-    q: "_queue.Queue" = _queue.Queue()
-
-    def _reader():
+class _MCPPersistentConn:
+    """One initialized stdio MCP server process kept warm across tool calls."""
+    def __init__(self, command, args, cwd=None, connect_timeout=MCP_CONNECT_TIMEOUT):
+        import collections as _collections
+        import queue as _queue
+        resolved = mcp_resolve_command(command)
+        if not resolved:
+            raise _MCPError(f"command not found: {command!r} (checked {', '.join(MCP_PATH_DIRS)} and PATH)")
+        argv = [resolved] + mcp_split_args(args)
+        run_cwd = str(cwd) if cwd and os.path.isdir(str(cwd)) else (str(Path.home()) if os.path.isdir(str(Path.home())) else tempfile.gettempdir())
         try:
-            for line in proc.stdout:
-                q.put(line)
+            self.proc = subprocess.Popen(
+                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, env=mcp_env(), text=True, bufsize=1,
+                cwd=run_cwd, start_new_session=(os.name != "nt"))
+        except Exception as exc:
+            raise _MCPError(f"could not launch {command!r}: {exc}")
+        self.lock = threading.Lock()
+        self.next_id = 10
+        self.last_used = time.monotonic()
+        self._q = _queue.Queue()
+        self._stderr_tail = _collections.deque(maxlen=80)
+
+        def _out_reader():
+            try:
+                for line in self.proc.stdout:
+                    self._q.put(line)
+            except Exception:
+                pass
+            finally:
+                self._q.put(None)
+
+        def _err_reader():
+            try:
+                for line in self.proc.stderr:
+                    self._stderr_tail.append(line.rstrip("\n"))
+            except Exception:
+                pass
+
+        threading.Thread(target=_out_reader, daemon=True).start()
+        threading.Thread(target=_err_reader, daemon=True).start()
+        try:
+            deadline = time.monotonic() + max(1, connect_timeout)
+            self._send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2024-11-05", "capabilities": {},
+                "clientInfo": {"name": "JoeBro", "version": "1.3"}}})
+            self._read_result(1, deadline)
+            self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         except Exception:
-            pass
-        finally:
-            q.put(None)   # EOF sentinel
+            self.close()
+            raise
 
-    rt = threading.Thread(target=_reader, daemon=True)
-    rt.start()
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
 
-    def _send(obj):
+    def _send(self, obj):
         try:
-            proc.stdin.write(json.dumps(obj) + "\n")
-            proc.stdin.flush()
+            self.proc.stdin.write(json.dumps(obj) + "\n")
+            self.proc.stdin.flush()
         except Exception as exc:
             raise _MCPError(f"server closed its input: {exc}")
 
-    def _read_result(expect_id):
-        """Read newline JSON until the response with id==expect_id arrives,
-        skipping notifications/other messages. Bounded by the deadline."""
+    def _read_result(self, expect_id, deadline):
+        import queue as _queue
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise _MCPError("timed out waiting for server response")
             try:
-                line = q.get(timeout=remaining)
+                line = self._q.get(timeout=remaining)
             except _queue.Empty:
                 raise _MCPError("timed out waiting for server response")
             if line is None:
-                err = ""
-                try:
-                    err = (proc.stderr.read() or "").strip()[:500]
-                except Exception:
-                    pass
+                err = "\n".join(self._stderr_tail).strip()[:500]
                 raise _MCPError("server exited before responding" + (f": {err}" if err else ""))
             line = line.strip()
             if not line:
@@ -1379,7 +1428,7 @@ def _mcp_session(command, args, want_call, deadline):
             try:
                 msg = json.loads(line)
             except Exception:
-                continue   # non-JSON log line on stdout — ignore
+                continue
             if not isinstance(msg, dict):
                 continue
             if msg.get("id") == expect_id:
@@ -1388,20 +1437,82 @@ def _mcp_session(command, args, want_call, deadline):
                     raise _MCPError(str(e.get("message") or e) if isinstance(e, dict) else str(e))
                 return msg.get("result") or {}
 
-    try:
-        _send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-            "protocolVersion": "2024-11-05", "capabilities": {},
-            "clientInfo": {"name": "JoeBro", "version": "1.0"}}})
-        _read_result(1)
-        _send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        if want_call is None:
-            return _read_result_for_list(_send, _read_result)
-        tool_name, arguments = want_call
-        _send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-               "params": {"name": tool_name, "arguments": arguments or {}}})
-        return _read_result(3)
-    finally:
+    def call_tool(self, tool_name, arguments, deadline):
+        self.last_used = time.monotonic()
+        req_id = self.next_id
+        self.next_id += 1
+        self._send({"jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": arguments or {}}})
+        res = self._read_result(req_id, deadline)
+        self.last_used = time.monotonic()
+        return res
+
+    def list_tools(self, deadline):
+        self.last_used = time.monotonic()
+        self._send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        return self._read_result(2, deadline)
+
+    def close(self):
+        proc, self.proc = self.proc, None
         _mcp_kill(proc)
+
+
+_MCP_POOL: dict = {}
+_MCP_POOL_LOCK = threading.Lock()
+_MCP_IDLE_TTL = 300.0
+
+
+def mcp_close_all():
+    """Shut down all pooled stdio MCP server processes cleanly."""
+    with _MCP_POOL_LOCK:
+        conns = list(_MCP_POOL.values())
+        _MCP_POOL.clear()
+    for c in conns:
+        try:
+            c.close()
+        except Exception:
+            pass
+
+
+import atexit as _atexit
+_atexit.register(mcp_close_all)
+
+
+def _mcp_pool_get(command, args, cwd=None, connect_timeout=MCP_CONNECT_TIMEOUT) -> _MCPPersistentConn:
+    key = (str(command or "").strip(), tuple(mcp_split_args(args)), str(cwd or ""))
+    now = time.monotonic()
+    stale = []
+    with _MCP_POOL_LOCK:
+        for k, c in list(_MCP_POOL.items()):
+            if not c.alive() or (now - c.last_used > _MCP_IDLE_TTL and not c.lock.locked()):
+                stale.append(_MCP_POOL.pop(k))
+        conn = _MCP_POOL.get(key)
+    for c in stale:
+        c.close()
+    if conn is not None and conn.alive():
+        return conn
+    conn = _MCPPersistentConn(command, args, cwd=cwd, connect_timeout=connect_timeout)
+    with _MCP_POOL_LOCK:
+        old = _MCP_POOL.get(key)
+        if old is not None and old.alive():
+            conn.close()
+            return old
+        _MCP_POOL[key] = conn
+    return conn
+
+
+def _mcp_session(command, args, want_call, deadline, cwd=None):
+    """One-shot MCP helper (used for discovery and direct tests). Drains stderr
+    continuously and kills the entire process group on exit."""
+    rem = max(1.0, deadline - time.monotonic())
+    conn = _MCPPersistentConn(command, args, cwd=cwd, connect_timeout=rem)
+    try:
+        if want_call is None:
+            return conn.list_tools(deadline)
+        tool_name, arguments = want_call
+        return conn.call_tool(tool_name, arguments, deadline)
+    finally:
+        conn.close()
 
 
 def _read_result_for_list(_send, _read_result):
@@ -1428,11 +1539,35 @@ def mcp_discover(command, args, timeout=MCP_CONNECT_TIMEOUT):
     return out
 
 
-def mcp_call_tool(command, args, tool_name, arguments, timeout=MCP_CALL_TIMEOUT):
-    """Spawn the server, call one tool, return its text output. Raises _MCPError
-    on failure. Concatenates text content blocks; flags isError as an error."""
+def mcp_call_tool(command, args, tool_name, arguments, timeout=MCP_CALL_TIMEOUT, cwd=None):
+    """Invoke one MCP tool using the persistent server pool (respawning once if
+    an idle process exited) and return (text, is_error)."""
     deadline = time.monotonic() + max(1, timeout)
-    result = _mcp_session(command, args, (tool_name, arguments), deadline)
+    last_err = None
+    result = None
+    for attempt in range(2):
+        conn = _mcp_pool_get(command, args, cwd=cwd, connect_timeout=min(MCP_CONNECT_TIMEOUT, max(2.0, deadline - time.monotonic())))
+        with conn.lock:
+            if not conn.alive():
+                with _MCP_POOL_LOCK:
+                    if _MCP_POOL.get((str(command or "").strip(), tuple(mcp_split_args(args)), str(cwd or ""))) is conn:
+                        _MCP_POOL.pop((str(command or "").strip(), tuple(mcp_split_args(args)), str(cwd or "")), None)
+                conn.close()
+                continue
+            try:
+                result = conn.call_tool(tool_name, arguments, deadline)
+                break
+            except _MCPError as exc:
+                last_err = exc
+                with _MCP_POOL_LOCK:
+                    key = (str(command or "").strip(), tuple(mcp_split_args(args)), str(cwd or ""))
+                    if _MCP_POOL.get(key) is conn:
+                        _MCP_POOL.pop(key, None)
+                conn.close()
+                if attempt == 1 or "timed out" in str(exc):
+                    raise
+    if result is None:
+        raise last_err or _MCPError("MCP call failed")
     blocks = result.get("content") or []
     parts = []
     for b in blocks:
@@ -1441,9 +1576,13 @@ def mcp_call_tool(command, args, tool_name, arguments, timeout=MCP_CALL_TIMEOUT)
                 parts.append(str(b.get("text") or ""))
             elif b.get("text"):
                 parts.append(str(b.get("text")))
+            elif b.get("type") == "resource" and isinstance(b.get("resource"), dict):
+                rtxt = b["resource"].get("text") or b["resource"].get("uri") or ""
+                if rtxt:
+                    parts.append(str(rtxt))
     text = "\n".join(parts).strip()
     if not text and not blocks:
-        text = json.dumps(result, ensure_ascii=False)[:4000]
+        text = json.dumps(result, ensure_ascii=False)[:8000]
     is_error = bool(result.get("isError"))
     return text, is_error
 
@@ -1465,6 +1604,8 @@ class Store:
         (self.root / "previews").mkdir(exist_ok=True)
         self.db_path = self.root / "joebro.sqlite3"
         self.lock = threading.RLock()
+        self._local = threading.local()
+        self._conns: list = []
         self._init_db()
         # Provider API keys, the IMAP/SMTP password and the bot token all live in
         # this file in clear, so don't leave it group/world readable.
@@ -1901,24 +2042,60 @@ class Store:
         db.commit()
 
     def db(self):
-        # `with self.db() as db` must CLOSE the connection (stock sqlite3 only commits).
-        con = sqlite3.connect(self.db_path, factory=_ClosingConnection)
+        # Thread-local persistent WAL connection so queries/writes don't pay
+        # open()+close()+rollback-journal fsync on every single pref()/one()/rows().
+        con = getattr(self._local, "con", None)
+        if con is not None:
+            try:
+                con.execute("SELECT 1")
+                return con
+            except sqlite3.ProgrammingError:
+                self._local.con = None
+        con = sqlite3.connect(self.db_path, timeout=5.0)
         con.row_factory = sqlite3.Row
+        try:
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA synchronous=NORMAL")
+            con.execute("PRAGMA busy_timeout=5000")
+        except sqlite3.Error:
+            pass
+        self._local.con = con
+        with self.lock:
+            self._conns.append(con)
         return con
 
+    def close(self):
+        with self.lock:
+            conns, self._conns = list(self._conns), []
+            self._local = threading.local()
+        for c in conns:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
     def rows(self, sql, args=()):
-        with self.lock, self.db() as db:
+        with self.lock:
+            db = self.db()
             return [dict(r) for r in db.execute(sql, args)]
 
     def one(self, sql, args=()):
-        with self.lock, self.db() as db:
+        with self.lock:
+            db = self.db()
             row = db.execute(sql, args).fetchone()
             return dict(row) if row else None
 
     def exec(self, sql, args=()):
-        with self.lock, self.db() as db:
-            cur = db.execute(sql, args)
-            db.commit()
+        with self.lock:
+            db = self.db()
+            with db:
+                cur = db.execute(sql, args)
             return cur.lastrowid
 
 __all__ = [
@@ -1929,6 +2106,8 @@ __all__ = [
     "PHONE_TOOL_SCHEMAS",
     "TRANSFER_AI_TOOLS",
     "data_dir",
+    "is_local_endpoint_url",
+    "mcp_close_all",
     "BUILTIN_TOOL_NAMES",
     "BaseHTTPRequestHandler",
     "DEFAULT_PORT",

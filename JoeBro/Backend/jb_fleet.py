@@ -30,7 +30,7 @@ SUBAGENT_SESSION_PREFIX = "subagent_session_"
 # Wall-clock ceiling for one subagent. A model call has its own socket timeout but
 # the agent loop runs many rounds, so nothing else bounds the total. 20 minutes:
 # the longest real subagent so far took 7. Override with JOEBRO_SUBAGENT_TIMEOUT (seconds).
-SUBAGENT_TIMEOUT = float(os.environ.get("JOEBRO_SUBAGENT_TIMEOUT") or 1200)
+SUBAGENT_TIMEOUT = float(os.environ.get("JOEBRO_SUBAGENT_TIMEOUT") or 3600)
 _CLOSE_LOCK = threading.Lock()
 INBOX_CAP = 500
 
@@ -50,7 +50,7 @@ def _truthy(v):
     return str(v).strip().lower() in ("1", "true", "yes", "on")
 
 
-MAX_PARALLEL_AGENTS = 3
+MAX_PARALLEL_AGENTS = 6
 _AGENT_SLOTS = threading.Semaphore(MAX_PARALLEL_AGENTS)
 _SUBAGENT_LOCK = threading.Lock()
 
@@ -396,7 +396,7 @@ class FleetMixin:
                 f = {"session": sid, "message": prompt, "model": row.get("model") or "",
                      "endpoint_id": row.get("endpoint_id") or "",
                      "permission_mode": row.get("permission_mode") or "sandbox",
-                     "max_tokens": "4000", "allow_web_search": "true"}
+                     "max_tokens": "16384", "allow_web_search": "true"}
                 if row.get("workdir"):
                     f["workdir"] = row["workdir"]
                 if is_sub:

@@ -126,6 +126,9 @@ class DesktopUseMixin:
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"tool": "desktop_use", "command": label, "output": "agent-desktop failed: " + str(exc), "exit_code": 1}
         if args.get("action") in ("snapshot", "find") and args.get("app"):
+            if len(self._DESKTOP_REFS) > 128:
+                for old_k in list(self._DESKTOP_REFS.keys())[:-64]:
+                    self._DESKTOP_REFS.pop(old_k, None)
             for sid in set(re.findall(r"@([A-Za-z0-9]+):e\d+", out)):
                 self._DESKTOP_REFS[sid] = str(args["app"])
-        return {"tool": "desktop_use", "command": label, "output": out[:24000] or "(no output)", "exit_code": code}
+        return {"tool": "desktop_use", "command": label, "output": out[:48000] or "(no output)", "exit_code": code}

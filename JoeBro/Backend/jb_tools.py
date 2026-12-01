@@ -29,8 +29,19 @@ DOC_WRITE_TOOLS = {"create_document", "edit_document", "update_document"}
 # to (and callable by) a session whose permission_mode is at least that level —
 # so e.g. an iPhone-control server can require Full access.
 _PERM_RANK = {"sandbox": 0, "readonly": 1, "full": 2}
-_FILE_TOOLS = {"list_files", "read_file", "read_pdf", "create_document",
+_FILE_TOOLS = {"list_files", "glob_files", "grep_files", "read_file", "read_pdf", "create_document",
                "edit_document", "update_document", "suggest_document"}
+_DESKTOP_AGENT_TOOLS = {"manage_plan", "spawn_subagent", "spawn_agent", "manage_agents"}
+
+
+def _normalize_doc_params(params):
+    if not isinstance(params, dict):
+        return None
+    out = {str(k).strip().lower(): v for k, v in params.items()}
+    for alias, canon in _DOC_PARAM_ALIASES.items():
+        if canon not in out and alias in out:
+            out[canon] = out[alias]
+    return out
 
 
 def _perm_allows(item_mode, session_mode):
@@ -91,7 +102,7 @@ class ToolsMixin:
         # touches files itself (it delegates that to chats). So it gets the
         # high-level tools only, with bash/python/file tools removed.
         if str(f.get("orchestrator") or "").lower() in ("1", "true", "yes"):
-            drop = {"bash", "python", "list_files", "read_file", "read_pdf",
+            drop = {"bash", "python", "list_files", "glob_files", "grep_files", "read_file", "read_pdf",
                     "create_document", "edit_document", "update_document", "suggest_document"}
             schemas = [t for t in FUNCTION_TOOL_SCHEMAS if t["function"]["name"] not in drop]
             if self._phone_toolset(f):
@@ -111,28 +122,27 @@ class ToolsMixin:
             return []
         readonly = (f.get("permission_mode") or "") == "readonly"
         full = (f.get("permission_mode") or "") == "full"
-        terminal_on = str(f.get("allow_bash") or "").lower() in ("1", "true", "yes") and full
-        # manage_chats belongs to the Telegram orchestrator ONLY (early-returned
-        # above). Offered to a normal chat, the model starts playing message bot:
-        # reading other chats, flipping their modes/permissions, and delegating
-        # its own work into them instead of doing it.
+        terminal_on = str(f.get("allow_bash") or "").lower() in ("1", "true", "yes", "on") and full
         drop = {"manage_chats"}
         if readonly:
             drop |= WRITE_SIDE_EFFECT_TOOLS            # read-only: no side effects at all
         if not has_folder and not full:
-            # File writes need a bound folder (or Full Access to a scratch dir).
-            drop |= {"list_files", "read_file", "read_pdf", "create_document", "edit_document", "update_document", "suggest_document"}
+            # File writes/reads need a bound folder (or Full Access to a scratch dir).
+            drop |= {"list_files", "glob_files", "grep_files", "read_file", "read_pdf", "create_document", "edit_document", "update_document", "suggest_document"}
         if not terminal_on:
-            # Never advertise the shell when the terminal toggle is off — the
-            # model would call it, get refused, then lie that it "ran" the command.
             drop |= {"bash", "python"}
-        if str(f.get("allow_web_search") or "").lower() not in ("1", "true", "yes"):
-            # The composer's search toggle gates web_search — off means the agent
-            # can't reach the web (it would otherwise always be available).
-            drop |= {"web_search"}
+        if str(f.get("allow_web_search") or "").lower() not in ("1", "true", "yes", "on"):
+            drop |= {"web_search", "fetch_url"}
         schemas = [t for t in FUNCTION_TOOL_SCHEMAS if t["function"]["name"] not in drop]
         if self._phone_toolset(f):         # silent phone runs (pulse, phone-agent tasks)
             schemas = self._phone_schemas(f, drop) + schemas
+        else:
+            # Desktop agent chats also get persistent plans and subagent/background delegation.
+            desk_skip = set(drop) | ({"spawn_subagent", "spawn_agent"} if self._truthy_flag(f.get("subagent")) else set())
+            for t in PHONE_TOOL_SCHEMAS:
+                tname = t["function"]["name"]
+                if tname in _DESKTOP_AGENT_TOOLS and tname not in desk_skip:
+                    schemas.append(self.subagent_schema(t) if tname == "spawn_subagent" else t)
         # Enabled custom API tools are offered alongside the built-ins (agent mode
         # only — we already returned [] for chat above). Their description is the
         # schema; the model infers the single `query` string from it.
@@ -200,7 +210,7 @@ class ToolsMixin:
         # A tool this turn was actually offered (find_tools in lazy mode, or one it
         # loaded, like manage_plan) always runs; others stay phone-chat only.
         offered = {t["function"]["name"] for t in (getattr(self, "_turn_tools", None) or []) if t.get("function")}
-        if not self._phone_toolset(form) and name not in offered:
+        if not self._phone_toolset(form) and name not in offered and name not in _DESKTOP_AGENT_TOOLS:
             raise ValueError(name + " is only available to the phone agent")
         if getattr(self, "_turn_form", None) is None:
             self._turn_form = form
@@ -248,7 +258,7 @@ class ToolsMixin:
 
     # ----- lazy loading: find_tools ------------------------------------------
 
-    MCP_AUTO_CAP = 8
+    MCP_AUTO_CAP = 16
     _STOP = {"the", "a", "an", "and", "or", "of", "to", "for", "in", "on", "my", "me", "i",
              "is", "it", "that", "this", "with", "what", "can", "you", "please", "get", "do"}
 
@@ -307,14 +317,18 @@ class ToolsMixin:
         return [out]
 
     def relevant_mcp_schemas(self, f, cap=None):
-        """MCP tools worth offering unprompted: ranked by word overlap with what
-        the user actually said. No overlap, no tools; find_tools covers the rest."""
+        """MCP tools worth offering unprompted: ranked by word overlap with the
+        current message AND recent conversation turns so follow-up turns ('reply to
+        the second one') retain active MCP tools."""
         all_schemas = self.mcp_tool_schemas(f)
         if not all_schemas:
             return []
         cap = self.MCP_AUTO_CAP if cap is None else cap
-        words = {w for w in re.findall(r"[a-z0-9]+", (f.get("message") or "").lower())
-                 if len(w) > 2 and w not in self._STOP}
+        recent = self._recent_text(f, turns=4)
+        msg_words = {w for w in re.findall(r"[a-z0-9]+", (f.get("message") or "").lower())
+                     if len(w) > 2 and w not in self._STOP}
+        words = msg_words | {w for w in re.findall(r"[a-z0-9]+", recent)
+                             if len(w) > 2 and w not in self._STOP}
         if not words:
             return []
         scored = []
@@ -324,7 +338,8 @@ class ToolsMixin:
             hits = words & hay
             if hits:
                 name_words = set(re.findall(r"[a-z0-9]+", fn["name"].lower()))
-                scored.append((len(hits) + 2 * len(words & name_words), fn["name"], sch))
+                score = len(hits) + 2 * len(words & name_words) + 2 * len(msg_words & hay)
+                scored.append((score, fn["name"], sch))
         scored.sort(key=lambda x: (-x[0], x[1]))
         return [sch for _, _, sch in scored[:cap]]
 
@@ -415,7 +430,7 @@ class ToolsMixin:
             if not query and len(params) == 1:
                 query = str(next(iter(params.values())))
         query = str(query or "")
-        if self.pref("cloak_mode") is not False:
+        if bool(self.pref("cloak_mode")) is True:
             query = cloak_text(query)
         method = (row.get("method") or "GET").strip().upper()
         base = (row.get("base_url") or "").strip()
@@ -571,9 +586,18 @@ class ToolsMixin:
         taken = jb_ext.first("mcp_call", self, row, real_tool, arguments)   # an extension may serve this tool itself
         if taken is not None:
             return taken
+        cwd = None
+        try:
+            sid = (getattr(self, "_turn_form", None) or {}).get("session") or ""
+            if sid:
+                w = (self.store.one("select workdir from sessions where id=?", (sid,)) or {}).get("workdir") or ""
+                if w.strip() and os.path.isdir(os.path.expanduser(w.strip())):
+                    cwd = os.path.expanduser(w.strip())
+        except Exception:
+            cwd = None
         try:
             text, is_error = mcp_call_tool(row.get("command") or "", row.get("args") or "",
-                                           real_tool, arguments)
+                                           real_tool, arguments, cwd=cwd)
             if not is_error:
                 filtered = jb_ext.first("mcp_output", row, real_tool, text or "")   # e.g. shrink an oversized result
                 if filtered is not None:
@@ -683,7 +707,7 @@ class ToolsMixin:
             return {"tool": "advisor", "command": label, "exit_code": 1,
                     "output": "No advisor model is set — pick one in Tools > Plugins > Advisor (gear)."}
         msg = self._post_chat(
-            {"model": model, "endpoint_id": ep, "max_tokens": "4000"},
+            {"model": model, "endpoint_id": ep, "max_tokens": "16384"},
             [{"role": "system", "content":
               "You are the Advisor: a stronger model that the user's everyday assistant consults "
               "when it needs help. Answer the question directly with expert, actionable advice. "
@@ -694,17 +718,18 @@ class ToolsMixin:
                     "output": "The advisor's endpoint is gone — re-pick the advisor model in its settings."}
         if isinstance(msg, str):
             return {"tool": "advisor", "command": label, "output": msg, "exit_code": 1}
-        out = (msg.get("content") or "").strip() or "(the advisor returned nothing)"
+        out = (msg.get("content") or "").strip() or (msg.get("reasoning_content") or "").strip() or "(the advisor returned nothing)"
         return {"tool": "advisor", "command": label, "output": "Advisor (" + model + "):\n" + out, "exit_code": 0}
 
-    def _run_one_tool(self, root, name, body, form, allow_outside, readonly):
+    def _run_one_tool(self, root, name, body, form, allow_outside, readonly, params=None):
         """Execute a single tool (name, body) and return its event, or None if
         the tool is disabled/unknown. Shared by the text and structured paths."""
         name = (name or "").strip().lower()
         if name == "write_file" or name in OBSOLETE_AI_TOOLS:
             return None
-        if root is None and name in _FILE_TOOLS:
-            return {"tool": name, "command": self.tool_command_summary(name, body),
+        norm_params = _normalize_doc_params(params) if isinstance(params, dict) else None
+        if root is None and name in _FILE_TOOLS and not self._device_bridge(self._session_host(form)):
+            return {"tool": name, "command": self.tool_command_summary(name, body, params=norm_params),
                     "exit_code": 1, "output": "No folder is bound to this chat. Bind a folder before using file tools; no file was created."}
         if readonly and name in WRITE_SIDE_EFFECT_TOOLS:
             return None
@@ -804,33 +829,21 @@ class ToolsMixin:
                     params = {"query": body or ""}
                 return self.run_custom_api_tool(crow, params)
             return None
-        gate = self._gate_doc_edit(name, body, form)
+        gate = self._gate_doc_edit(name, body, form, params=norm_params)
         if gate is not None:
             return gate
         try:
-            output = self.execute_production_tool(root, name, body, form, allow_outside=allow_outside)
-            event = {"tool": name, "command": self.tool_command_summary(name, body),
+            output = self.execute_production_tool(root, name, body, form, allow_outside=allow_outside, params=norm_params)
+            event = {"tool": name, "command": self.tool_command_summary(name, body, params=norm_params),
                      "output": output, "exit_code": 0}
             if name in ("create_document", "edit_document", "update_document"):
-                event["doc"] = self._doc_event_payload(root, name, body, allow_outside, form)
+                event["doc"] = self._doc_event_payload(root, name, body, allow_outside, form, params=norm_params)
             return event
         except Exception as exc:
-            return {"tool": name, "command": self.tool_command_summary(name, body),
+            return {"tool": name, "command": self.tool_command_summary(name, body, params=norm_params),
                     "output": str(exc), "exit_code": 1}
 
-    def _gate_doc_edit(self, name, body, form):
-        """Approval gate for AI document writes when the caller sends ask_doc_edit.
-        ONLY the Telegram bot sends it now ("Ask before commands & edits") — it has
-        no editor to show a banner in, so approval goes over the prompt channel.
-        The app NEVER sends it: "Require approval for AI edits" is the editor's
-        client-side Apply/Reject banner, and "Ask before running commands" is the
-        only thing that raises blocking popups (bash/python).
-        An edit to a doc that's OPEN in the editor passes straight through: the
-        app holds it as a pending Apply/Reject diff in the editor, so there's no
-        blocking prompt and no timeout. Anything else needs the permission prompt
-        BEFORE the file is touched; if there's no live prompt channel the write
-        is refused rather than silently applied. Returns a denied event to skip
-        the write, or None to allow it."""
+    def _gate_doc_edit(self, name, body, form, params=None):
         if name not in DOC_WRITE_TOOLS:
             return None
         f = form or {}
@@ -840,9 +853,9 @@ class ToolsMixin:
         with _PERMISSION_GUARD:
             if "doc_edit" in _SESSION_ALLOW.get(sid, set()):
                 return None
-        if self._doc_edit_is_open(body, f):
+        if self._doc_edit_is_open(body, f, params=params):
             return None
-        command = self.tool_command_summary(name, body)
+        command = self.tool_command_summary(name, body, params=params)
         emit = getattr(self, "_perm_emit", None)
         if not emit:
             return {"tool": name, "command": command,
@@ -858,16 +871,12 @@ class ToolsMixin:
         return {"tool": name, "command": command,
                 "output": "Edit not applied — you declined it.", "exit_code": 1}
 
-    def _doc_edit_is_open(self, body, f):
-        """True when the write targets a doc that's open in the app's editor
-        (the app sends open tab ids/titles as open_docs). Matches the same
-        local-<relpath> / basename scheme the editor uses. Rich .doc/.docx tabs
-        render from disk, so they can't show a pending diff — never 'open'."""
+    def _doc_edit_is_open(self, body, f, params=None):
         raw = f.get("open_docs") or ""
         if not raw:
             return False
-        fields = self.parse_tool_fields(body)
-        rel = (fields.get("path") or fields.get("title") or "").strip()
+        fields = params if isinstance(params, dict) else self.parse_tool_fields(body)
+        rel = str(fields.get("path") or fields.get("title") or "").strip()
         if not rel or rel.lower().endswith((".doc", ".docx")):
             return False
         entries = {s.strip() for s in raw.split("\n") if s.strip()}
@@ -876,18 +885,11 @@ class ToolsMixin:
             sub = sub[2:]
         return ("local-" + sub) in entries or sub.rsplit("/", 1)[-1] in entries
 
-    def _doc_event_payload(self, root, name, body, allow_outside, form=None):
-        """The {doc_id,title,language,content} for a document the AI just wrote,
-        so the app can open it / refresh the open tab. Matches the app's
-        "local-<relpath>" id scheme so the open tab updates in place. For a chat
-        bound to a remote DEVICE folder (e.g. a Mac-local folder while this
-        backend runs on the Pi) the file lives on the device, so read it back
-        through the bridge — otherwise the Pi reads a path it can't see and the
-        editor never refreshes."""
+    def _doc_event_payload(self, root, name, body, allow_outside, form=None, params=None):
         import posixpath
         try:
-            fields = self.parse_tool_fields(body)
-            rel = (fields.get("path") or fields.get("title") or "").strip()
+            fields = params if isinstance(params, dict) else self.parse_tool_fields(body)
+            rel = str(fields.get("path") or fields.get("title") or "").strip()
             if not rel:
                 return None
             bridge = self._device_bridge(self._session_host(form)) if form else None
@@ -950,12 +952,16 @@ class ToolsMixin:
             pass
         return None
 
-    def tool_command_summary(self, name, body):
-        fields = self.parse_tool_fields(body)
-        target = fields.get("path") or fields.get("title") or ""
+    def tool_command_summary(self, name, body, params=None):
+        fields = params if isinstance(params, dict) else self.parse_tool_fields(body)
+        target = str(fields.get("path") or fields.get("title") or fields.get("url") or fields.get("pattern") or "")
         if target.strip():
-            return target.strip()
-        if body.strip():
+            return target.strip()[:160]
+        if isinstance(params, dict):
+            cmd = str(params.get("command") or params.get("code") or params.get("query") or "")
+            if cmd.strip():
+                return cmd.strip().splitlines()[0][:160]
+        if (body or "").strip():
             return body.strip().splitlines()[0][:160]
         return name
 
@@ -1053,22 +1059,26 @@ class ToolsMixin:
         return text
 
     def _slice_lines(self, text, spec):
-        """The `lines` window for a text file — what `pages` is for a PDF. Same
-        deal: no spec means whole lines up to the cap plus where to resume."""
+        """The `lines` window for a text file — what `pages` is for a PDF. Even when
+        an explicit open-ended or huge `spec` ('201-') is given, cap each returned
+        window at `_read_budget()` so `_clip_tool_output` never cuts out the middle."""
         lines = text.splitlines()
         total = len(lines)
+        if total == 0:
+            return ""
         budget = self._read_budget()
         if str(spec or "").strip():
-            first, last = self._parse_range(spec, total, unit="line")
+            first, req_last = self._parse_range(spec, total, unit="line")
         elif len(text) <= budget:
             return text
         else:
-            first, last, used = 1, 0, 0
-            for i, line in enumerate(lines, start=1):
-                used += len(line) + 1
-                if used > budget and last:
-                    break
-                last = i
+            first, req_last = 1, total
+        last, used = first - 1, 0
+        for i in range(first, req_last + 1):
+            used += len(lines[i - 1]) + 1
+            if used > budget and last >= first:
+                break
+            last = i
         body = "\n".join(lines[first - 1:last])
         if (first, last) == (1, total):
             return body
@@ -1076,33 +1086,113 @@ class ToolsMixin:
             f'Call read_file again with lines: "{last + 1}-" for the rest. ---'
             if last < total else "End of file. ---")
 
-    def execute_file_tool(self, root, name, body, allow_outside=False, form=None):
+    _SEARCH_SKIP_DIRS = {".git", "node_modules", "__pycache__", "target", ".venv", ".build", ".mypy_cache", ".pytest_cache"}
+
+    def execute_file_tool(self, root, name, body, allow_outside=False, form=None, params=None):
+        import fnmatch as _fnmatch
         root = Path(root).expanduser().resolve()
         if not root.exists() or not root.is_dir():
             raise ValueError("session workdir is not available")
+        fields = _normalize_doc_params(params) if isinstance(params, dict) else self.parse_tool_fields(body)
         if name == "list_files":
-            fields = self.parse_tool_fields(body)
-            rel = (fields.get("path") or body.strip() or ".").strip()
+            rel = str(fields.get("path") or (body.strip() if not isinstance(params, dict) else "") or ".").strip()
             base = self.resolve_tool_path(root, rel, allow_outside)
             if base.is_file():
                 return str(base.relative_to(root) if base.is_relative_to(root) else base)
             if not base.exists() or not base.is_dir():
                 raise ValueError(f"folder not found: {rel}")
-            # One level only (dirs first, marked with a trailing /), so the agent
-            # gets a clean, navigable listing and drills in with `path`.
             rows = []
             for p in sorted(base.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
-                if p.name.startswith("."):
+                if p.name in (".git", ".DS_Store"):
                     continue
                 rows.append(p.name + ("/" if p.is_dir() else ""))
                 if len(rows) >= 400:
-                    rows.append("… (truncated — list a sub-folder to narrow down)")
+                    rows.append("… (truncated — list a sub-folder or use glob_files to narrow down)")
                     break
             header = "" if rel in (".", "") else rel.rstrip("/") + "/\n"
             return header + ("\n".join(rows) or "(empty folder)")
+        if name == "glob_files":
+            pat = str(fields.get("pattern") or "**/*").strip() or "**/*"
+            rel = str(fields.get("path") or ".").strip() or "."
+            max_r = max(1, min(500, int(fields.get("max_results") or 200)))
+            base = self.resolve_tool_path(root, rel, allow_outside)
+            if not base.exists() or not base.is_dir():
+                raise ValueError(f"folder not found: {rel}")
+            matches = []
+            for dirpath, dirnames, filenames in os.walk(base):
+                dirnames[:] = sorted(d for d in dirnames if d not in self._SEARCH_SKIP_DIRS)
+                for fn in sorted(filenames):
+                    if fn == ".DS_Store":
+                        continue
+                    full_p = Path(dirpath) / fn
+                    rel_p = full_p.relative_to(base).as_posix()
+                    disp_p = full_p.relative_to(root).as_posix() if full_p.is_relative_to(root) else str(full_p)
+                    if (pat == "**/*"
+                            or _fnmatch.fnmatch(rel_p, pat)
+                            or _fnmatch.fnmatch(fn, pat)
+                            or (pat.startswith("**/") and (_fnmatch.fnmatch(rel_p, pat[3:]) or _fnmatch.fnmatch(fn, pat[3:])))):
+                        matches.append(disp_p)
+                        if len(matches) >= max_r:
+                            break
+                if len(matches) >= max_r:
+                    break
+            if not matches:
+                return f"No files matched '{pat}'."
+            suffix = f"\n… (stopped at {max_r} matches)" if len(matches) >= max_r else ""
+            return "\n".join(matches) + suffix
+        if name == "grep_files":
+            pat = str(fields.get("pattern") or "").strip()
+            if not pat:
+                raise ValueError("grep_files requires pattern")
+            rel = str(fields.get("path") or ".").strip() or "."
+            gpat = str(fields.get("glob") or "").strip()
+            cs = str(fields.get("case_sensitive", True)).lower() not in ("false", "0", "no")
+            max_r = max(1, min(300, int(fields.get("max_results") or 100)))
+            try:
+                rx = re.compile(pat, 0 if cs else re.IGNORECASE)
+            except re.error:
+                rx = re.compile(re.escape(pat), 0 if cs else re.IGNORECASE)
+            base = self.resolve_tool_path(root, rel, allow_outside)
+            if not base.exists():
+                raise ValueError(f"path not found: {rel}")
+            cand_files = [base] if base.is_file() else []
+            if base.is_dir():
+                for dirpath, dirnames, filenames in os.walk(base):
+                    dirnames[:] = sorted(d for d in dirnames if d not in self._SEARCH_SKIP_DIRS)
+                    for fn in sorted(filenames):
+                        if fn == ".DS_Store" or Path(fn).suffix.lower() in IMAGE_EXTS | {".pdf", ".docx", ".xlsx", ".apkg", ".pyc", ".pyz", ".zip", ".dmg"}:
+                            continue
+                        full_p = Path(dirpath) / fn
+                        rel_p = full_p.relative_to(base).as_posix()
+                        if gpat and not (_fnmatch.fnmatch(rel_p, gpat) or _fnmatch.fnmatch(fn, gpat)):
+                            continue
+                        cand_files.append(full_p)
+            hits = []
+            for fp in cand_files:
+                try:
+                    st = fp.stat()
+                    if st.st_size > 2_000_000:
+                        continue
+                    raw_b = fp.read_bytes()
+                    if b"\x00" in raw_b[:4096]:
+                        continue
+                    txt = raw_b.decode("utf-8", "replace")
+                except OSError:
+                    continue
+                disp = fp.relative_to(root).as_posix() if fp.is_relative_to(root) else str(fp)
+                for lineno, line in enumerate(txt.splitlines(), 1):
+                    if rx.search(line):
+                        hits.append(f"{disp}:{lineno}: {line[:300]}")
+                        if len(hits) >= max_r:
+                            break
+                if len(hits) >= max_r:
+                    break
+            if not hits:
+                return f"No matches found for '{pat}'."
+            suffix = f"\n… (stopped at {max_r} matches)" if len(hits) >= max_r else ""
+            return "\n".join(hits) + suffix
         if name == "read_file":
-            fields = self.parse_tool_fields(body)
-            rel = (fields.get("path") or body.strip()).strip()
+            rel = str(fields.get("path") or (body.strip() if not isinstance(params, dict) else "")).strip()
             if not rel:
                 raise ValueError("read_file requires path")
             target = self.resolve_tool_path(root, rel, allow_outside)
@@ -1111,14 +1201,10 @@ class ToolsMixin:
             if target.suffix.lower() == ".pdf":
                 return self.read_pdf_text(target, fields.get("pages"))
             if target.suffix.lower() in IMAGE_EXTS:
-                # The actual image is attached to the conversation by run_agent so
-                # the model can see it; this is just the tool's text acknowledgement.
                 return f"[image {rel} is shown to you below — look at it directly]"
-            # `pages` on a text file means lines — the model reaches for it out of habit.
             return self._slice_lines(read_doc_context(target), fields.get("lines") or fields.get("pages"))
         if name == "read_pdf":
-            fields = self.parse_tool_fields(body)
-            rel = (fields.get("path") or body.strip()).strip()
+            rel = str(fields.get("path") or (body.strip() if not isinstance(params, dict) else "")).strip()
             if not rel:
                 raise ValueError("read_pdf requires path")
             target = self.resolve_tool_path(root, rel, allow_outside)
@@ -1128,22 +1214,19 @@ class ToolsMixin:
                 raise ValueError(f"not a PDF: {rel}")
             return self.read_pdf_text(target, fields.get("pages"))
         if name == "create_document":
-            fields = self.parse_tool_fields(body)
-            content = fields.get("content") or ""
+            content = str(fields.get("content") if fields.get("content") is not None else "")
             append = str(fields.get("append") or "").lower() in ("1", "true", "yes")
-            if not (fields.get("path") or fields.get("title") or "").strip() and not content.strip():
-                # A mangled tool call arrives with neither — that is what leaves
-                # empty Untitled.md files behind.
+            if not str(fields.get("path") or fields.get("title") or "").strip() and not content.strip():
                 raise ValueError("create_document got no path and no content — nothing was written; "
                                  "call it again with both")
-            rel = (fields.get("path") or fields.get("title") or "Untitled.md").strip()
+            rel = str(fields.get("path") or fields.get("title") or "Untitled.md").strip()
             target = self.resolve_tool_path(root, rel, allow_outside)
             with lock_for_path(target):
                 if append and target.is_file():
                     content = self._join_chunk(read_doc_text(target), content, target.suffix.lower())
                 backup_existing(target)
                 write_doc_text(target, content)
-            language = fields.get("language") or target.suffix.lstrip(".") or "markdown"
+            language = str(fields.get("language") or target.suffix.lstrip(".") or "markdown")
             ts = now_iso()
             row = self.store.one("select id from documents where file_path=?", (str(target),))
             if row:
@@ -1159,49 +1242,44 @@ class ToolsMixin:
                 )
             return f"File written: {target}"
         if name == "edit_document":
-            fields = self.parse_tool_fields(body)
-            rel = (fields.get("path") or fields.get("title") or "").strip()
+            rel = str(fields.get("path") or fields.get("title") or "").strip()
             if not rel:
-                # The model often means "the doc" — the one open in the editor.
                 rel = ((self.open_doc_context(form or {}) or {}).get("path") or "").strip()
             if not rel:
                 raise ValueError("edit_document requires path — pass the file's path from the bound folder (see list_files)")
             target = self.resolve_tool_path(root, rel, allow_outside)
-            region = (fields.get("region") or "body").strip().lower()
-            # Lock the whole read-modify-write so a concurrent edit can't be lost.
+            region = str(fields.get("region") or "body").strip().lower()
             with lock_for_path(target):
                 if is_docx(target) and region in ("header", "footer"):
                     cur = docx_extras(target).get(region, "")
-                    if "content" in fields:
-                        new = fields["content"]
+                    if "content" in fields and fields["content"] is not None:
+                        new = str(fields["content"])
                     else:
                         find = fields.get("find")
                         if find is None:
                             raise ValueError("edit_document requires find/replace or content")
-                        if find not in cur:
+                        if str(find) not in cur:
                             raise ValueError(f"could not find text in {target.name} {region}")
-                        new = cur.replace(find, fields.get("replace", ""), 1)
+                        new = cur.replace(str(find), str(fields.get("replace") or ""), 1)
                     backup_existing(target)
                     docx_write_extra(target, region, new)
                     return f"File edited ({region}): {target}"
-                # .docx find/replace patches the file in place so every bit of
-                # formatting, colour and imagery survives the edit.
-                if is_docx(target) and "content" not in fields:
+                if is_docx(target) and ("content" not in fields or fields["content"] is None):
                     find = fields.get("find")
                     if find is None:
                         raise ValueError("edit_document requires find/replace or content")
                     backup_existing(target)
-                    if not docx_replace_in_place(target, find, fields.get("replace", "")):
+                    if not docx_replace_in_place(target, str(find), str(fields.get("replace") or "")):
                         raise ValueError(f"could not find text in {target.name}")
                     updated = read_doc_text(target)
                 else:
                     text = read_doc_text(target)
                     note = ""
-                    if "content" in fields:
-                        updated = fields["content"]
+                    if "content" in fields and fields["content"] is not None:
+                        updated = str(fields["content"])
                     else:
                         updated, note = apply_find_replace(
-                            text, fields.get("find"), fields.get("replace", ""),
+                            text, fields.get("find"), str(fields.get("replace") if fields.get("replace") is not None else ""),
                             replace_all=str(fields.get("replace_all") or "").lower() in ("1", "true", "yes"),
                             occurrence=fields.get("occurrence"), name=target.name)
                     backup_existing(target)
@@ -1216,47 +1294,60 @@ class ToolsMixin:
         raise ValueError(f"unsupported tool {name}")
 
     def require_full_terminal(self, form, tool):
-        if str(form.get("allow_bash") or "").lower() != "true":
+        if str(form.get("allow_bash") or "").lower() not in ("1", "true", "yes", "on"):
             raise ValueError(f"{tool} requires the terminal toggle to be enabled.")
         if (form.get("permission_mode") or "") != "full":
             raise ValueError(f"{tool} requires Full access. Bound-folder mode is not a real shell sandbox.")
 
-    def bash_tool(self, root, body, form, allow_outside=False):
+    @staticmethod
+    def _run_subproc_group(argv, cwd, timeout_sec):
+        import signal as _signal
+        timeout_sec = max(5, min(600, int(timeout_sec or 120)))
+        proc = subprocess.Popen(
+            argv, cwd=cwd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=(os.name != "nt"),
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            if hasattr(os, "killpg"):
+                try:
+                    os.killpg(proc.pid, _signal.SIGKILL)
+                except Exception:
+                    proc.kill()
+            else:
+                proc.kill()
+            try:
+                stdout, stderr = proc.communicate(timeout=3)
+            except Exception:
+                stdout, stderr = "", ""
+            raise RuntimeError(f"Command timed out after {timeout_sec}s" + (f"\n{(stdout or '') + (stderr or '')}".rstrip()[:2000] if (stdout or stderr) else ""))
+        out = (stdout or "") + (("\n" + stderr) if stderr else "")
+        if proc.returncode != 0:
+            raise RuntimeError(out.strip() or f"{argv[0]} exited {proc.returncode}")
+        return out.strip() or "(no output)"
+
+    def bash_tool(self, root, body, form, allow_outside=False, params=None):
         self.require_full_terminal(form, "bash")
         cwd = str(root) if root and root.exists() else str(Path.home())
-        proc = subprocess.run(
-            ["/bin/bash", "-lc", body],
-            cwd=cwd,
-            text=True,
-            capture_output=True,
-            timeout=60,
-        )
-        out = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
-        if proc.returncode != 0:
-            raise RuntimeError(out.strip() or f"bash exited {proc.returncode}")
-        return out.strip() or "(no output)"
+        cmd = str((params or {}).get("command") or (params or {}).get("cmd") or body or "")
+        t_sec = (params or {}).get("timeout") or 120
+        return self._run_subproc_group(["/bin/bash", "-lc", cmd], cwd, t_sec)
 
-    def python_tool(self, root, body, form, allow_outside=False):
+    def python_tool(self, root, body, form, allow_outside=False, params=None):
         self.require_full_terminal(form, "python")
         cwd = str(root) if root and root.exists() else str(Path.home())
-        proc = subprocess.run(
-            ["python3", "-I", "-c", body],
-            cwd=cwd,
-            text=True,
-            capture_output=True,
-            timeout=60,
-        )
-        out = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
-        if proc.returncode != 0:
-            raise RuntimeError(out.strip() or f"python exited {proc.returncode}")
-        return out.strip() or "(no output)"
+        code = str((params or {}).get("code") or (params or {}).get("script") or body or "")
+        t_sec = (params or {}).get("timeout") or 120
+        return self._run_subproc_group(["python3", "-I", "-c", code], cwd, t_sec)
 
-    def web_search_tool(self, body):
-        args = self.parse_tool_args(body)
-        query = (args.get("query") or body.splitlines()[0] if body.strip() else "").strip()
+    def web_search_tool(self, body, params=None):
+        args = params if isinstance(params, dict) else self.parse_tool_args(body)
+        query = str(args.get("query") or args.get("q") or (body.splitlines()[0] if (body or "").strip() else "")).strip()
         if not query:
             raise ValueError("web_search requires query")
-        results = self.search_web(query, count=5)
+        cnt = max(1, min(20, int(args.get("count") or 8)))
+        results = self.search_web(query, count=cnt)
         rows = []
         for r in results:
             rows.append(f"- {r['title']}\n  {r['url']}")
@@ -1264,8 +1355,54 @@ class ToolsMixin:
                 rows.append(f"  {r['snippet']}")
         return "\n".join(rows) if rows else "No results found."
 
-    def search_web(self, query, count=5):
-        if self.pref("cloak_mode") is not False:
+    def fetch_url_tool(self, body, params=None, allow_outside=False):
+        import html as _html
+        import ipaddress as _ipaddress
+        args = params if isinstance(params, dict) else self.parse_tool_args(body)
+        url = str(args.get("url") or args.get("href") or (body or "").strip()).strip()
+        if not url.startswith(("http://", "https://")):
+            raise ValueError("fetch_url requires an http:// or https:// URL")
+        max_chars = max(1000, min(60000, int(args.get("max_chars") or 30000)))
+        parsed = urllib.parse.urlparse(url)
+        host = (parsed.hostname or "").strip()
+        if not host:
+            raise ValueError("fetch_url: invalid URL host")
+        if not allow_outside:
+            try:
+                infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+                for info in infos:
+                    ip = _ipaddress.ip_address(info[4][0])
+                    if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                        raise ValueError(f"fetch_url refuses private/local address ({host}) without Full Access")
+            except ValueError:
+                raise
+            except OSError as exc:
+                raise ValueError(f"Could not resolve {host}: {exc}")
+        ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+        req = urllib.request.Request(url, headers={"User-Agent": ua, "Accept": "text/html,application/json,text/plain;q=0.9,*/*;q=0.5"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            raw = resp.read(2_500_000).decode("utf-8", "replace")
+        if "json" in ctype:
+            try:
+                text = json.dumps(json.loads(raw), ensure_ascii=False, indent=2)
+            except Exception:
+                text = raw
+        elif "html" in ctype or "<html" in raw[:1000].lower() or "<body" in raw[:2000].lower():
+            cleaned = re.sub(r"(?is)<(script|style|noscript|svg|head)\b.*?>.*?</\1>", " ", raw)
+            cleaned = re.sub(r"(?i)<br\s*/?>|</(p|div|li|tr|h[1-6]|section|article|blockquote)>", "\n", cleaned)
+            cleaned = re.sub(r"(?s)<[^>]+>", " ", cleaned)
+            cleaned = _html.unescape(cleaned)
+            lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in cleaned.splitlines()]
+            text = "\n".join(ln for ln in lines if ln)
+        else:
+            text = raw.strip()
+        if len(text) > max_chars:
+            return text[:max_chars] + f"\n\n… [truncated at {max_chars:,} of {len(text):,} characters]"
+        return text or "(page had no extractable text)"
+
+    def search_web(self, query, count=8):
+        if bool(self.pref("cloak_mode")) is True:
             query = cloak_text(query)
         self.ensure_searxng()   # prefer the local searxng (better results) ...
         for base in self.searxng_urls():
@@ -1318,8 +1455,9 @@ class ToolsMixin:
         logs = self.store.root / "searxng"
         logs.mkdir(exist_ok=True)
         try:
-            subprocess.Popen([py, "-m", "searx.webapp"], cwd=src, env=env,
-                             stdout=open(logs / "searxng.log", "ab"), stderr=subprocess.STDOUT)
+            with open(logs / "searxng.log", "ab") as lf:
+                subprocess.Popen([py, "-m", "searx.webapp"], cwd=src, env=env,
+                                 stdout=lf, stderr=subprocess.STDOUT, start_new_session=(os.name != "nt"))
         except Exception:
             return False
         deadline = time.time() + 12   # searxng takes a few seconds to come up
@@ -1443,32 +1581,38 @@ class ToolsMixin:
                     break
             except Exception:
                 continue
+        import html as _html
         results, seen = [], set()
+        snippets = [
+            _html.unescape(re.sub(r"\s+", " ", re.sub(r"<.*?>", "", sm.group(1))).strip())
+            for sm in re.finditer(r'<(?:a|td|div)[^>]+class="[^"]*(?:result__snippet|result-snippet)[^"]*"[^>]*>(.*?)</(?:a|td|div)>', html, re.S)
+        ]
         patterns = [
             r'<a[^>]+class="(?:result__a|result-link)"[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
             r'<a[^>]+href="([^"]+)"[^>]*class="(?:result__a|result-link)"[^>]*>(.*?)</a>',
         ]
         for pattern in patterns:
-            for m in re.finditer(pattern, html, re.S):
+            for idx, m in enumerate(re.finditer(pattern, html, re.S)):
                 href = m.group(1).replace("&amp;", "&")
                 if "uddg=" in href:
                     href = urllib.parse.parse_qs(urllib.parse.urlparse(href).query).get("uddg", [href])[0]
                 if href.startswith("//"):
                     href = "https:" + href
                 href = urllib.parse.unquote(href)
-                title = re.sub(r"\s+", " ", re.sub(r"<.*?>", "", m.group(2))).strip()
+                title = _html.unescape(re.sub(r"\s+", " ", re.sub(r"<.*?>", "", m.group(2))).strip())
+                snip = snippets[idx] if idx < len(snippets) else ""
                 if title and href.startswith("http") and href not in seen:
                     seen.add(href)
-                    results.append({"title": title, "url": href, "snippet": ""})
+                    results.append({"title": title, "url": href, "snippet": snip})
                 if len(results) >= count:
                     return results
             if results:
                 break
         return results
 
-    def suggest_document_tool(self, root, body, allow_outside=False):
-        fields = self.parse_tool_fields(body)
-        rel = (fields.get("path") or fields.get("title") or "").strip()
+    def suggest_document_tool(self, root, body, allow_outside=False, params=None):
+        fields = _normalize_doc_params(params) if isinstance(params, dict) else self.parse_tool_fields(body)
+        rel = str(fields.get("path") or fields.get("title") or "").strip()
         if not rel:
             raise ValueError("suggest_document requires path")
         target = self.resolve_tool_path(root, rel, allow_outside)
@@ -1836,38 +1980,43 @@ class ToolsMixin:
             return "\n".join(outs) or "No email UIDs supplied."
         raise ValueError(f"unsupported email tool {name}")
 
-    def execute_production_tool(self, root, name, body, form, allow_outside=False):
+    def execute_production_tool(self, root, name, body, form, allow_outside=False, params=None):
         if name == "read_attachment":
-            args = self.parse_tool_args(body)
+            args = params if isinstance(params, dict) else self.parse_tool_args(body)
             row = self.store.one("select * from uploads where id=?", (str(args.get("attachment_id") or ""),))
             if not row:
                 raise ValueError("Unknown uploaded attachment")
             path = Path(row["path"])
             if path.suffix.lower() not in (".docx", ".pdf", ".txt", ".md", ".csv", ".json", ".xml", ".html", ".htm", ".log", ".xlsx", ".apkg"):
                 raise ValueError("This attachment needs a compatible visual or binary reader")
-            text = self.read_pdf_text(path) if path.suffix.lower() == ".pdf" else read_doc_context(path)
+            text = self.read_pdf_text(path, args.get("pages")) if path.suffix.lower() == ".pdf" else read_doc_context(path)
             return self._slice_lines(text, args.get("lines")).replace("Call read_file again", "Call read_attachment again")
         if name in PHONE_TOOL_NAMES:
-            return self.phone_tool(name, body, form)
-        if name in ("list_files", "read_file", "read_pdf", "create_document", "edit_document", "update_document", "suggest_document"):
+            return self.phone_tool(name, json.dumps(params) if isinstance(params, dict) else body, form)
+        if name in REMOTE_ROUTED_TOOLS:
+            host = self._session_host(form)
+            bridge = self._device_bridge(host)
+            if bridge:
+                if name in ("bash", "python"):
+                    self.require_full_terminal(form, name)
+                return self._remote_tool(bridge, host, name, body, form, params=params)
+        if name in ("list_files", "glob_files", "grep_files", "read_file", "read_pdf", "create_document", "edit_document", "update_document", "suggest_document"):
             if root is None:
-                # No bound folder: only Full Access may use a scratch workspace
-                # (sandbox/read-only correctly get "no folder").
                 if not allow_outside:
                     raise ValueError("No folder is bound to this chat. Bind a folder, or use Full Access.")
                 root = (app_support_dir() / "workspace")
                 root.mkdir(parents=True, exist_ok=True)
-            if name in ("list_files", "read_file", "read_pdf"):
-                return self.execute_file_tool(root, name, body, allow_outside=allow_outside, form=form)
             if name == "suggest_document":
-                return self.suggest_document_tool(root, body, allow_outside=allow_outside)
-            return self.execute_file_tool(root, name, body, allow_outside=allow_outside, form=form)
+                return self.suggest_document_tool(root, body, allow_outside=allow_outside, params=params)
+            return self.execute_file_tool(root, name, body, allow_outside=allow_outside, form=form, params=params)
         if name == "bash":
-            return self.bash_tool(root, body, form, allow_outside=allow_outside)
+            return self.bash_tool(root, body, form, allow_outside=allow_outside, params=params)
         if name == "python":
-            return self.python_tool(root, body, form, allow_outside=allow_outside)
+            return self.python_tool(root, body, form, allow_outside=allow_outside, params=params)
         if name == "web_search":
-            return self.web_search_tool(body)
+            return self.web_search_tool(body, params=params)
+        if name == "fetch_url":
+            return self.fetch_url_tool(body, params=params, allow_outside=allow_outside)
         if name == "manage_memory":
             return self.manage_memory_tool(body)
         if name == "manage_tasks":
@@ -2061,33 +2210,38 @@ class ToolsMixin:
         current = None
         buf = []
         block = False  # current field used a YAML block scalar (content: |-)
-        key_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_ -]*):\s*(.*)$")
+        # Consume at most ONE optional space after ':' so leading code indentation on line 1 survives!
+        key_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_ -]*): ?(.*)$")
+        known_keys = {
+            "path", "title", "language", "region", "content", "find", "replace", "reason",
+            "pages", "lines", "replace_all", "occurrence", "append", "pattern", "glob",
+            "case_sensitive", "max_results", "url", "max_chars",
+        }
 
         def flush():
             text = "\n".join(buf)
-            # Block scalars come indented under the key — dedent to recover it.
             return (textwrap.dedent(text) if block else text).rstrip("\n")
 
-        for line in body.splitlines():
+        for line in (body or "").splitlines():
             m = key_re.match(line)
-            if m and m.group(1).strip().lower().replace(" ", "_") in {
-                "path", "title", "language", "region", "content", "find", "replace", "reason",
-                "pages", "lines", "replace_all", "occurrence", "append"
-            }:
+            k = m.group(1).strip().lower().replace(" ", "_") if m else ""
+            val = m.group(2) if m else ""
+            # Once `content` has started, ignore `title:`/`language:`/`path:` inside YAML frontmatter,
+            # while still honoring trailing boolean/numeric flags like `append: true`!
+            allow_after_content = (
+                (k in ("append", "replace_all") and val.strip().lower() in ("true", "false", "1", "0", "yes", "no"))
+                or (k == "occurrence" and val.strip().isdigit())
+            )
+            if m and k in known_keys and (current != "content" or allow_after_content):
                 if current is not None:
                     fields[current] = flush()
-                current = m.group(1).strip().lower().replace(" ", "_")
-                val = m.group(2)
-                # YAML block scalar indicator (|, |-, >, >- …): real content is
-                # on the following indented lines — models love this for content.
+                current = k
                 if val.strip() in ("|", "|-", "|+", ">", ">-", ">+"):
                     block = True
                     buf = []
                 else:
                     block = False
-                    # `content:` alone must not seed an empty first line — that
-                    # prepends a spurious newline to the file.
-                    buf = [val] if val else []
+                    buf = [val] if val != "" else []
             elif current is not None:
                 buf.append(line)
         if current is not None:

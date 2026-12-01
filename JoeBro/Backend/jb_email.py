@@ -150,7 +150,7 @@ class EmailMixin:
     _imap_thread = None
     IMAP_POOL_IDLE_MAX = 3
     IMAP_TIMEOUT = 240
-    IMAP_PING_AFTER = 20
+    IMAP_PING_AFTER = 60
     IMAP_ERRORS = (imaplib.IMAP4.abort, OSError, EOFError)
 
     @staticmethod

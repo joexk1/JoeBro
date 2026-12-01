@@ -11,6 +11,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -72,11 +73,20 @@ def prepare(repo, task_id, title, root, branch="", worktree=""):
     return {"repo": top, "branch": branch, "worktree": worktree, "base_branch": base_branch, "base_commit": base_commit, "reused": False}
 
 
-def agent_argv(agent, prompt, model="", budget=0, commands=None, resume_id=""):
+def agent_argv(agent, prompt, model="", budget=0, commands=None, resume_id="", permission=""):
     argv = list((commands or {}).get(agent) or COMMANDS.get(agent) or [])
     if not argv:
         raise ValueError("unknown agent: %s" % agent)
     custom = agent in (commands or {})
+    if not custom and permission == "full":
+        if agent == "claude":
+            argv = [a for i, a in enumerate(argv) if a != "acceptEdits" and not (a == "--permission-mode" and i + 1 < len(argv) and argv[i + 1] == "acceptEdits")]
+            argv += ["--dangerously-skip-permissions"]
+        elif agent == "codex":
+            argv = ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "{prompt}"]
+        elif agent == "agy":
+            argv = [a for i, a in enumerate(argv) if a != "accept-edits" and not (a == "--mode" and i + 1 < len(argv) and argv[i + 1] == "accept-edits")]
+            argv += ["--dangerously-skip-permissions"]
     argv = [a.replace("{prompt}", prompt).replace("{model}", model or "").replace("{budget}", str(budget or "")) for a in argv]
     if not custom:
         if model and agent in MODEL_FLAG:
@@ -94,7 +104,7 @@ PERMISSIONS = ("", "ask", "edits", "full")
 # Permission level -> each harness's own flags ("ask" = its default prompts).
 PERMISSION_FLAGS = {
     "claude": {"edits": ["--permission-mode", "acceptEdits"], "full": ["--dangerously-skip-permissions"]},
-    "codex": {"edits": ["--full-auto"], "full": ["--dangerously-bypass-approvals-and-sandbox"]},
+    "codex": {"edits": ["-a", "on-request", "-s", "workspace-write"], "full": ["--dangerously-bypass-approvals-and-sandbox"]},
     "agy": {"edits": ["--mode", "accept-edits"], "full": ["--dangerously-skip-permissions"]},
 }
 
@@ -195,7 +205,7 @@ def collect(worktree, base_commit, title, test_command="", test_timeout=900, sho
         if code != 0:       # no identity configured on this machine
             git(worktree, "-c", "user.name=JoeBro Night Shift", "-c", "user.email=night-shift@localhost", "commit", "-m", "Night Shift: " + title[:60])
     _, head = git(worktree, "rev-parse", "HEAD")
-    _, count = git(worktree, "rev-list", "--count", "%s..HEAD" % base_commit)
+    _, count = git(worktree, "rev-list", "--count", "%s..HEAD" % base_commit, "--")
     files = []
     _, numstat = git(worktree, "diff", "--numstat", base_commit, "HEAD")
     for line in numstat.splitlines():
@@ -208,14 +218,25 @@ def collect(worktree, base_commit, title, test_command="", test_timeout=900, sho
                      "file_list": files[:60]})
     if test_command and res["commits"]:
         t0 = time.time()
+        proc = subprocess.Popen(test_command, shell=True, cwd=worktree, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, start_new_session=True, env=dict(os.environ, **no_push_env()))
         try:
-            p = subprocess.run(test_command, shell=True, cwd=worktree, capture_output=True, text=True, timeout=test_timeout,
-                               env=dict(os.environ, **no_push_env()))
-            code, out = p.returncode, (p.stdout + p.stderr)
+            out, _ = proc.communicate(timeout=test_timeout)
+            code = proc.returncode
         except subprocess.TimeoutExpired:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(proc.pid, sig)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
             code, out = 124, "test command timed out"
         res["tests"] = {"command": test_command, "passed": code == 0, "exit_code": code, "duration_s": int(time.time() - t0),
-                        "output_tail": out[-1500:]}
+                        "output_tail": (out or "")[-3000:]}
         git(worktree, "checkout", "--", ".")          # tests must not leave the committed work dirty
     return res
 
@@ -276,6 +297,11 @@ def tmux_launch(name, cwd, argv, env=None):
     cmd = [tmux, "new-session", "-d", "-s", name, "-c", cwd]
     for k, v in (env or {}).items():
         cmd += ["-e", "%s=%s" % (k, v)]
+    # Under systemd the node's cgroup is killed on restart/update, and a tmux server
+    # started from it would die with it (taking every open session along). Give the
+    # session its own scope so it outlives the node. (launchd: tmux already detaches.)
+    if sys.platform.startswith("linux") and os.environ.get("INVOCATION_ID") and shutil.which("systemd-run"):
+        cmd = ["systemd-run", "--user", "--scope", "--quiet", "--collect"] + cmd
     p = subprocess.run(cmd + argv, capture_output=True, text=True, timeout=20)
     if p.returncode != 0:
         raise ValueError("tmux could not start the session: " + (p.stderr or p.stdout).strip()[:200])
@@ -319,7 +345,7 @@ def run_agent_tmux(name, argv, cwd, max_minutes=60, env=None, stop=None, log_pat
         if subprocess.run([tmux, "has-session", "-t", name], capture_output=True).returncode != 0 and not os.path.exists(exitf):
             time.sleep(0.5)             # the session ended without an exit file (killed by hand)
             break
-        time.sleep(0.3)
+        time.sleep(0.3 if time.time() - started < 2.0 else 1.5)
     subprocess.run([tmux, "kill-session", "-t", name], capture_output=True)
     try:
         code = int(open(exitf).read().strip())

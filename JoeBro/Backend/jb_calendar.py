@@ -540,6 +540,10 @@ class CalendarMixin:
             dt = dt.replace(tzinfo=zi)
         return dt.isoformat(timespec="seconds")
 
+    _caldav_sync_cache = {}
+    _caldav_sync_lock = threading.Lock()
+    CALDAV_SYNC_TTL = 60.0
+
     def calendar_events(self, q):
         cfg = self.pref("calendar_connection") or {}
         if cfg.get("type") == "caldav":
@@ -557,8 +561,17 @@ class CalendarMixin:
                     return dt if dt.tzinfo else dt.replace(tzinfo=zone)
                 ws = _bound("start", now - timedelta(days=CAL_WINDOW_PAST_DAYS))
                 we = _bound("end", now + timedelta(days=CAL_WINDOW_FUTURE_DAYS))
-                rows = self.caldav_fetch_events(cfg, ws, we)
-                self.replace_cached_caldav_events(rows, ws, we)
+                ckey = (str(self.store.root), cfg.get("url") or "", ws.strftime("%Y-%m-%d"), we.strftime("%Y-%m-%d"))
+                force = str((q or {}).get("refresh") or "").lower() in ("1", "true", "yes")
+                with self._caldav_sync_lock:
+                    last_ts = self._caldav_sync_cache.get(ckey, 0.0)
+                if force or (time.monotonic() - last_ts >= self.CALDAV_SYNC_TTL):
+                    rows = self.caldav_fetch_events(cfg, ws, we)
+                    self.replace_cached_caldav_events(rows, ws, we)
+                    with self._caldav_sync_lock:
+                        self._caldav_sync_cache[ckey] = time.monotonic()
+                else:
+                    rows = self.store.rows("select * from events order by dtstart")
                 return self.json({"events": [self.event_json(r) for r in rows]})
             except Exception as exc:
                 return self.json({"detail": f"CalDAV sync failed: {exc}"}, 502)
