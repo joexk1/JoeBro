@@ -3,6 +3,14 @@
     <channel>
         <title>JoeBro</title>
         <item>
+            <title>1.8.0</title>
+            <pubDate>Sun, 06 Dec 2026 22:53:47 +0100</pubDate>
+            <sparkle:version>11</sparkle:version>
+            <sparkle:shortVersionString>1.8.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/joexk1/joebro/releases/download/v1.8.0/JoeBro-1.8.0.dmg" length="9077314" type="application/octet-stream" sparkle:edSignature="4TFqTIj/Bd6BixGNdhdEIMblJMhzAuKPTVPfavdGI568WCGq6nTYH1Wf6NOau58uYtVGKPJRetZXIhNkinODBQ=="/>
+        </item>
+        <item>
             <title>1.7.0</title>
             <pubDate>Tue, 01 Dec 2026 16:50:33 +0100</pubDate>
             <sparkle:version>10</sparkle:version>
@@ -20,21 +28,6 @@
             <sparkle:shortVersionString>1.5.0</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
             <enclosure url="https://github.com/joexk1/joebro/releases/download/v1.7.0/JoeBro-1.5.0.dmg" length="10704681" type="application/octet-stream" sparkle:edSignature="hgrLwUrAvLRv0nMqVH+5FRF4FkbnSOAzKAz54uSslnnBs8QIB7KDFfAh3ongGoq6hYxegeKY6CqHGEPS5B8dCQ=="/>
-        </item>
-        <item>
-            <title>1.4.0</title>
-            <pubDate>Tue, 03 Nov 2026 12:48:49 +0100</pubDate>
-            <sparkle:version>7</sparkle:version>
-            <sparkle:shortVersionString>1.4.0</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/joexk1/joebro/releases/download/v1.4.0/JoeBro-1.4.0.dmg" length="9219396" type="application/octet-stream" sparkle:edSignature="5IzJZLKbSTGs8SgJek7Cc8H8TMX6EfLrW8m2oh+g5CgBgdVveZ2pppXuCdLVPOIXI+/Fe6eh4wTMADoECbBVDw=="/>
-            <sparkle:deltas>
-                <enclosure url="https://github.com/joexk1/joebro/releases/download/v1.4.0/JoeBro7-6.delta" sparkle:deltaFrom="6" length="1430026" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="943248" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="2jlMKujFOY6BZX8rNf2Rh+YVzEWz2LRvnP4rnotMaTYXLaeCfePfsEiEG8+lsrzvZ+I8I5qTEUv+OrGFZ+OYAQ=="/>
-                <enclosure url="https://github.com/joexk1/joebro/releases/download/v1.4.0/JoeBro7-5.delta" sparkle:deltaFrom="5" length="3556554" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977616" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="t3Dr5iNchvoF3QBgoWO8REFIuPDKxrpMOWpiunUXDwsq8jydbHakNGOhymnEe2j79z+sV6qO2C2r7N3mJQiMBw=="/>
-                <enclosure url="https://github.com/joexk1/joebro/releases/download/v1.4.0/JoeBro7-4.delta" sparkle:deltaFrom="4" length="3684786" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977616" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="cVjE9OpCB+cMTLy8NhlGsfJPtZUNBQ7jRz/1Z2u5TTMi8P5T+3pOVYB+5B5+tREQzZilaol16PKYzjlci6pYAw=="/>
-                <enclosure url="https://github.com/joexk1/joebro/releases/download/v1.4.0/JoeBro7-3.delta" sparkle:deltaFrom="3" length="3736634" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977616" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="Q408RsrdYuX+qLyVoiB8Y9OJFP/inzJXf/LfFlZ95rftlzi5EdWD8Wr/6gXt2ebDZh8jhTvWuyTl19S7SXG7Bg=="/>
-                <enclosure url="https://github.com/joexk1/joebro/releases/download/v1.4.0/JoeBro7-2.delta" sparkle:deltaFrom="2" length="3787586" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977616" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="b7ucAAltNQ9XOqGogkVhuEB5ebbvfvcQmEa5BRPUHh2GB27VW5M6gBfPi8TI1XPqOjBYq6MDp8v+4PCk4Lj3DA=="/>
-            </sparkle:deltas>
         </item>
     </channel>
 </rss>
