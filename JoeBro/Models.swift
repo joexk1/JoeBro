@@ -585,6 +585,7 @@ struct AgentRun: Decodable, Identifiable, Hashable {
     var source = ""             // coding: claude | codex | opencode | agy
     var host = ""               // coding: linked computer slug
     var cwd = ""                // coding: working folder
+    var pid = 0                 // coding: local OS process id (when reported by backend)
     var progress: String
     var sessionID: String
     var model: String
@@ -602,11 +603,26 @@ struct AgentRun: Decodable, Identifiable, Hashable {
     var prompt: AgentPrompt?    // coding: the question / menu on its screen while it waits on you
 
     enum CodingKeys: String, CodingKey {
-        case id, kind, title, status, live, open, source, host, cwd, progress, model, error, result, messages, prompt
+        case id, kind, title, status, live, open, source, host, cwd, pid, progress, model, error, result, messages, prompt
         case availableModels = "available_models"
         case sessionID = "session_id", refID = "ref_id", parentID = "parent_id"
         case createdAt = "created_at", startedAt = "started_at", finishedAt = "finished_at"
         case resultChars = "result_chars", resultTruncated = "result_truncated"
+    }
+
+    init(id: String, kind: String, title: String, status: String, live: Bool, open: Bool = false,
+         source: String = "", host: String = "", cwd: String = "", pid: Int = 0, progress: String = "",
+         sessionID: String = "", model: String = "", availableModels: [CodingModelOption]? = nil,
+         refID: String = "", parentID: String = "", createdAt: String = "", startedAt: String = "",
+         finishedAt: String = "", error: String = "", result: String = "", resultChars: Int = 0,
+         resultTruncated: Bool = false, messages: [AgentMessage]? = nil, prompt: AgentPrompt? = nil) {
+        self.id = id; self.kind = kind; self.title = title; self.status = status; self.live = live
+        self.open = open; self.source = source; self.host = host; self.cwd = cwd; self.pid = pid
+        self.progress = progress; self.sessionID = sessionID; self.model = model
+        self.availableModels = availableModels; self.refID = refID; self.parentID = parentID
+        self.createdAt = createdAt; self.startedAt = startedAt; self.finishedAt = finishedAt
+        self.error = error; self.result = result; self.resultChars = resultChars
+        self.resultTruncated = resultTruncated; self.messages = messages; self.prompt = prompt
     }
 
     // Decoded defensively: this shape is also the iOS client's contract, so a
@@ -622,6 +638,7 @@ struct AgentRun: Decodable, Identifiable, Hashable {
         source = (try? c.decode(String.self, forKey: .source)) ?? ""
         host = (try? c.decode(String.self, forKey: .host)) ?? ""
         cwd = (try? c.decode(String.self, forKey: .cwd)) ?? ""
+        pid = (try? c.decode(Int.self, forKey: .pid)) ?? 0
         progress = (try? c.decode(String.self, forKey: .progress)) ?? ""
         sessionID = (try? c.decode(String.self, forKey: .sessionID)) ?? ""
         model = (try? c.decode(String.self, forKey: .model)) ?? ""

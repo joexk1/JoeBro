@@ -1,4 +1,6 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 // Coding agents as chats: transcript, composer, approvals. Used by AgentsPanel and the Inbox.
 
@@ -22,11 +24,22 @@ extension APIClient {
     }
 
     /// The agent's terminal screen (or its last hook lines when it has no controllable terminal).
-    func codingScreen(id: String, lines: Int = 40) async throws -> String {
+    func codingScreen(id: String, lines: Int = 60) async throws -> String {
         let out = try await sendJSON("api/coding-agents/\(id)/screen?lines=\(lines)", method: "GET")
         if let s = out["screen"] as? String { return s }
         if let l = out["lines"] as? [String] { return l.joined(separator: "\n") }
         return ""
+    }
+
+    /// Send a control key (escape, ctrl+c, enter, etc.) directly to the agent's PTY / terminal.
+    func codingKeys(id: String, keys: String) async throws {
+        _ = try await sendJSON("api/coding-agents/\(id)/keys", body: ["keys": keys])
+    }
+
+    /// Cleanly terminate a coding agent's PTY / terminal session and mark it ended.
+    func codingEnd(id: String) async throws -> String {
+        let out = try await sendJSON("api/coding-agents/\(id)/end", body: [:])
+        return (out["detail"] as? String) ?? "Session ended"
     }
 }
 
@@ -151,6 +164,7 @@ struct AgentApprovalButtons: View {
 struct AgentChatThread: View {
     let run: AgentRun
     var readOnly = false        // a finished session's overview: read it, then Resume
+    var externalShowScreen: Binding<Bool>? = nil
     var onChanged: () async -> Void = {}
     @State private var draft = ""
     @State private var mic = MicRecorder()
@@ -209,22 +223,38 @@ struct AgentChatThread: View {
     @State private var customModelText = ""
     @State private var echoes: [(text: String, via: String)] = []
     @State private var error: String?
-    @State private var showScreen = false
+    @State private var localShowScreen = false
     @State private var screen = ""
+    @State private var attachments: [URL] = []
+    @State private var dropTargeted = false
     @State private var inputFocused = false
     @State private var inputHeight: CGFloat = 22
+    private var showScreen: Bool { externalShowScreen?.wrappedValue ?? localShowScreen }
+    private func toggleScreen() {
+        if let ext = externalShowScreen { ext.wrappedValue.toggle() } else { localShowScreen.toggle() }
+    }
     private var focused: Bool { inputFocused }
 
     private var messages: [AgentMessage] { run.messages ?? [] }
 
-    private enum Item { case message(AgentMessage), tools([String]) }
-    /// Consecutive tool lines fold into one row.
-    private var items: [Item] {
-        var out: [Item] = []
-        for m in messages {
+    private struct ThreadItem: Identifiable {
+        let id: String
+        let payload: Payload
+        enum Payload { case message(AgentMessage), tools([String]) }
+    }
+    /// Consecutive tool lines fold into one row with stable identity.
+    private var items: [ThreadItem] {
+        var out: [ThreadItem] = []
+        for (idx, m) in messages.enumerated() {
             if !["user", "assistant", "approval", "notice", "event"].contains(m.role) {
-                if case .tools(let l) = out.last { out[out.count - 1] = .tools(l + [m.content]) } else { out.append(.tools([m.content])) }
-            } else { out.append(.message(m)) }
+                if let last = out.last, case .tools(let l) = last.payload {
+                    out[out.count - 1] = ThreadItem(id: last.id, payload: .tools(l + [m.content]))
+                } else {
+                    out.append(ThreadItem(id: "t-\(idx)-\(m.content.prefix(24))", payload: .tools([m.content])))
+                }
+            } else {
+                out.append(ThreadItem(id: "m-\(idx)-\(m.role)-\(m.content.prefix(24))", payload: .message(m)))
+            }
         }
         return out
     }
@@ -235,11 +265,12 @@ struct AgentChatThread: View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 2) {
-                        ForEach(Array(items.enumerated()), id: \.offset) { i, item in
-                            switch item {
-                            case .message(let m): bubble(m, last: i == items.count - 1).padding(.vertical, 7)
-                            case .tools(let lines): AgentToolGroup(lines: lines, running: working && i == items.count - 1)
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        let list = items
+                        ForEach(Array(list.enumerated()), id: \.element.id) { i, item in
+                            switch item.payload {
+                            case .message(let m): bubble(m, last: i == list.count - 1).padding(.vertical, 7)
+                            case .tools(let lines): AgentToolGroup(lines: lines, running: working && i == list.count - 1)
                             }
                         }
                         // Local echo only until the agent's own feed shows the message (no duplicates).
@@ -259,17 +290,23 @@ struct AgentChatThread: View {
                     .frame(maxWidth: .infinity)
                 }
                 .onChange(of: messages.count + echoes.count) { _, _ in
+                    echoes.removeAll { e in messages.contains { $0.role == "user" && sameMessage($0.content, e.text) } }
                     withAnimation(JB.smooth) { proxy.scrollTo("end", anchor: .bottom) }
                 }
+                .onChange(of: run.model) { _, _ in pickedModel = nil }
                 .onAppear { proxy.scrollTo("end", anchor: .bottom) }
             }
             if canSend { composer }
         }
-        .task(id: showScreen) {
+        .task(id: "\(showScreen)|\(run.id)") {
             guard showScreen else { return }
             while !Task.isCancelled {
-                screen = (try? await APIClient.shared.codingScreen(id: run.id)) ?? screen
-                try? await Task.sleep(for: .seconds(2))
+                if let local = LocalPtyManager.shared.session(for: run.id) {
+                    screen = local.screenText(maxLines: 80)
+                } else {
+                    screen = (try? await APIClient.shared.codingScreen(id: run.id, lines: 80)) ?? screen
+                }
+                try? await Task.sleep(for: .seconds(1.2))
             }
         }
     }
@@ -343,10 +380,40 @@ struct AgentChatThread: View {
     }
 
     private var screenView: some View {
-        Text(screen.isEmpty ? " " : screen)
-            .font(.jbMono(10.5)).foregroundStyle(JB.ink2).textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(JB.s3).jbSurface(.raised, radius: JB.rCard)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "terminal").font(.jb(11)).foregroundStyle(JB.accent)
+                Text("Live Terminal").font(.jb(11.5, .semibold)).foregroundStyle(JB.ink2)
+                Spacer()
+                ForEach([("Esc", "escape"), ("Ctrl+C", "ctrl+c"), ("Tab", "tab"), ("⇧Tab", "shift+tab"), ("↑", "up"), ("↓", "down"), ("Enter", "enter")], id: \.1) { label, key in
+                    Button(label) {
+                        Task {
+                            if let local = LocalPtyManager.shared.session(for: run.id) {
+                                local.sendKey(key)
+                            } else {
+                                try? await APIClient.shared.codingKeys(id: run.id, keys: key)
+                            }
+                            try? await Task.sleep(for: .milliseconds(200))
+                            if let local = LocalPtyManager.shared.session(for: run.id) {
+                                screen = local.screenText(maxLines: 80)
+                            } else {
+                                screen = (try? await APIClient.shared.codingScreen(id: run.id, lines: 80)) ?? screen
+                            }
+                        }
+                    }
+                    .font(.jbMono(10.5))
+                    .buttonStyle(.jbGhost)
+                }
+            }
+            ScrollView {
+                Text(screen.isEmpty ? "Waiting for terminal output…" : screen)
+                    .font(.jbMono(10.5)).foregroundStyle(JB.ink2).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 260)
+        }
+        .padding(JB.s3).jbSurface(.raised, radius: JB.rCard)
+        .overlay(RoundedRectangle(cornerRadius: JB.rCard, style: .continuous).strokeBorder(JB.line, lineWidth: 1))
     }
 
     private var activeModel: String { pickedModel ?? run.model }
@@ -364,13 +431,20 @@ struct AgentChatThread: View {
     private func switchModel(to model: String) async {
         switchingModel = true
         defer { switchingModel = false }
+        if let local = LocalPtyManager.shared.session(for: run.id) {
+            local.writeText("/model " + model, pressEnter: true)
+            pickedModel = model
+            error = nil
+            await onChanged()
+            return
+        }
         do {
             _ = try await APIClient.shared.codingSetModel(id: run.id, model: model, harness: run.harness)
             pickedModel = model
             error = nil
             await onChanged()
         } catch {
-            self.error = "Model change needs the agent idle in a Kitty/tmux terminal: " + error.localizedDescription
+            self.error = "Model change needs the agent in a controllable terminal: " + error.localizedDescription
         }
     }
 
@@ -418,11 +492,30 @@ struct AgentChatThread: View {
     private var composer: some View {
         VStack(alignment: .leading, spacing: 6) {
             VStack(alignment: .leading, spacing: 8) {
+                if !attachments.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(attachments, id: \.self) { url in
+                                HStack(spacing: 5) {
+                                    Image(systemName: isImageFile(url) ? "photo" : "doc").font(.jb(10.5)).foregroundStyle(JB.accent)
+                                    Text(url.lastPathComponent).font(.jb(11.5)).foregroundStyle(JB.ink).lineLimit(1)
+                                    Button { attachments.removeAll { $0 == url } } label: {
+                                        Image(systemName: "xmark").font(.jb(9, .semibold)).foregroundStyle(JB.ink3)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 8).padding(.vertical, 4)
+                                .background(RoundedRectangle(cornerRadius: JB.rControl, style: .continuous).fill(JB.raised))
+                                .overlay(RoundedRectangle(cornerRadius: JB.rControl, style: .continuous).strokeBorder(JB.line, lineWidth: 1))
+                            }
+                        }
+                    }
+                }
                 // The JoeBro composer's own text view: ⇧↩ new line, ↑ recalls your last message, slash keys.
                 ZStack(alignment: .topLeading) {
                     if draft.isEmpty {
-                        Text("Message \(run.title.isEmpty ? "agent" : run.title)")
-                            .font(.jb(14)).foregroundStyle(JB.ink3)
+                        Text(dropTargeted ? "Drop image or file to attach…" : "Message \(run.title.isEmpty ? "agent" : run.title)")
+                            .font(.jb(14)).foregroundStyle(dropTargeted ? JB.accent : JB.ink3)
                             .padding(.top, 2).padding(.leading, 7)
                             .allowsHitTesting(false)
                     }
@@ -431,7 +524,17 @@ struct AgentChatThread: View {
                         .frame(height: inputHeight)
                 }
                 HStack(spacing: 6) {
+                    Button { pickAttachment() } label: { Image(systemName: "paperclip") }
+                        .buttonStyle(JBIconButtonStyle(size: 26))
+                        .help("Attach image or file (or drag & drop)")
                     if !run.harness.isEmpty { agentModelMenu }
+                    if externalShowScreen == nil {
+                        Button { toggleScreen() } label: {
+                            Image(systemName: showScreen ? "terminal.fill" : "terminal")
+                        }
+                        .buttonStyle(JBIconButtonStyle(size: 26, active: showScreen))
+                        .help(showScreen ? "Hide terminal screen" : "Show live terminal screen")
+                    }
                     Spacer()
                     Button {
                         mic.toggle { t in draft = draft.isEmpty ? t : draft + " " + t }
@@ -447,8 +550,8 @@ struct AgentChatThread: View {
                     .buttonStyle(JBIconButtonStyle(size: 26))
                     .help(mic.isRecording ? "Stop recording" : "Voice input")
                     Button { submit() } label: { Image(systemName: "arrow.up") }
-                        .buttonStyle(JBIconButtonStyle(size: 30, active: !draft.isEmpty))
-                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || sending)
+                        .buttonStyle(JBIconButtonStyle(size: 30, active: !draft.isEmpty || !attachments.isEmpty))
+                        .disabled((draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty) || sending)
                         .keyboardShortcut(.return, modifiers: .command)
                 }
             }
@@ -456,7 +559,10 @@ struct AgentChatThread: View {
             .background {
                 RoundedRectangle(cornerRadius: JB.rPanel, style: .continuous).fill(JB.readFill)
                     .overlay(RoundedRectangle(cornerRadius: JB.rPanel, style: .continuous)
-                        .strokeBorder(focused ? JB.accent.opacity(0.7) : JB.line, lineWidth: 1))
+                        .strokeBorder(dropTargeted ? JB.accent : (focused ? JB.accent.opacity(0.7) : JB.line), lineWidth: dropTargeted ? 1.5 : 1))
+            }
+            .onDrop(of: [.fileURL, .image], isTargeted: $dropTargeted) { providers in
+                handleDrop(providers)
             }
             .animation(JB.fade, value: focused)
             .overlay(alignment: .topLeading) {
@@ -496,11 +602,61 @@ struct AgentChatThread: View {
         return false
     }
 
+    private func isImageFile(_ url: URL) -> Bool {
+        ["png", "jpg", "jpeg", "webp", "gif", "heic", "tiff"].contains(url.pathExtension.lowercased())
+    }
+
+    private func pickAttachment() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Attach"
+        if panel.runModal() == .OK {
+            for u in panel.urls where !attachments.contains(u) { attachments.append(u) }
+        }
+    }
+
+    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        var accepted = false
+        for p in providers {
+            if p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                accepted = true
+                p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    let url: URL? = (item as? URL) ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+                    if let url {
+                        Task { @MainActor in
+                            if !attachments.contains(url) { attachments.append(url) }
+                        }
+                    }
+                }
+            } else if p.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                accepted = true
+                p.loadDataRepresentation(forTypeIdentifier: UTType.png.identifier) { data, _ in
+                    guard let data else { return }
+                    let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("joebro-drops", isDirectory: true)
+                    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    let file = dir.appendingPathComponent("drop-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6)).png")
+                    if (try? data.write(to: file)) != nil {
+                        Task { @MainActor in attachments.append(file) }
+                    }
+                }
+            }
+        }
+        return accepted
+    }
+
     /// Clears the box in the same event as Return (no select-all flash), then sends.
     private func submit() {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !sending else { return }
+        var text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let files = attachments
+        guard (!text.isEmpty || !files.isEmpty), !sending else { return }
+        if !files.isEmpty {
+            let refs = files.map { "@\($0.path)" }.joined(separator: " ")
+            text = text.isEmpty ? refs : "\(text)\n\n\(refs)"
+        }
         draft = ""
+        attachments = []
         Task { await send(text) }
     }
 
@@ -511,6 +667,13 @@ struct AgentChatThread: View {
         echoes.append((text, working ? "queued" : "sending"))
         let idx = echoes.count - 1
         defer { sending = false }
+        if let local = LocalPtyManager.shared.session(for: run.id), local.running {
+            local.writeText(text, pressEnter: true)
+            if echoes.indices.contains(idx) { echoes[idx].via = "sent" }
+            error = nil
+            await onChanged()
+            return
+        }
         do {
             let how = try await APIClient.shared.codingSend(id: run.id, text: text)
             if echoes.indices.contains(idx) { echoes[idx].via = how == "terminal" && !working ? "sent" : "queued" }

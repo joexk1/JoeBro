@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.8.0 — 2026-12-06
+
+### Added
+
+- **Native PTY coding agent manager.** Start and resume Claude Code, Codex, OpenCode, and Antigravity sessions directly in managed POSIX pseudo-terminals (both backend `jb_pty` and native macOS `LocalPtyManager`), with live terminal screen streaming, quick control keys (`Esc`, `Ctrl+C`, `Tab`, arrows, `Enter`), and clean session termination (`End`).
+- **Redesigned Coding Agent launcher & resume flow.** Unified New / Resume modal with harness availability indicators, model picker, permission modes, optional isolated git worktrees, inline folder browser, and session handoff.
+
+### Fixed & Improved
+
+- **Session resume reliability.** Fixed host-slug mismatches when resuming local PTY sessions, preserved PTY routing when real CLI hooks take over with canonical session IDs, and eliminated infinite loading spinners on stale or moved sessions.
+- **Instant closed-terminal cleanup.** Automatically reconciles and clears coding agent rows from the sidebar when Kitty (or other terminal apps) close or when local agent processes exit, and lowered backend reconcile intervals.
+- **Shared memory path normalization.** Resolved symlinked macOS paths (`/var` vs `/private/var`) when generating project briefs.
+
 ## 1.7.0 — 2026-12-01
 
 ### Fixed & Improved

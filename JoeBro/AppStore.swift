@@ -365,7 +365,8 @@ final class AppStore {
 
     func loadSessions() async {
         do {
-            sessions = try await api.sessions().filter { $0.archived != true }
+            let next = try await api.sessions().filter { $0.archived != true }
+            if next != sessions { sessions = next }
         } catch {
             if isCancellation(error) { return }
             // Sleep/wake and network re-handshakes kill in-flight refreshes with
@@ -373,7 +374,8 @@ final class AppStore {
             // there's no list on screen (background refresh noise otherwise).
             try? await Task.sleep(for: .seconds(2))
             if let list = try? await api.sessions() {
-                sessions = list.filter { $0.archived != true }
+                let next = list.filter { $0.archived != true }
+                if next != sessions { sessions = next }
                 return
             }
             if sessions.isEmpty {

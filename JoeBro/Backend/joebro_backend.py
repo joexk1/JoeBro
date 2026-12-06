@@ -268,6 +268,8 @@ class Handler(*jb_ext.mixins(), PersonalUpdatesMixin, BriefingMixin, AutonomyMix
             if (q.get("tree") or "") in ("1", "true"):
                 return self.json({"ok": True, "nodes": self.coding_nodes(), "tree": self.coding_nodes(tree=True)})
             return self.json({"ok": True, "nodes": self.coding_nodes()})
+        if path == "/api/coding-agents/capabilities":
+            return self.json(self.coding_capabilities())
         if path == "/api/coding-agents/inbox":
             return self.json(self.coding_inbox_pull(q))
         if path.startswith("/api/coding-agents/") and path.endswith("/screen"):
@@ -283,7 +285,7 @@ class Handler(*jb_ext.mixins(), PersonalUpdatesMixin, BriefingMixin, AutonomyMix
             return self.json({"ok": True, "summary": self.health_summary(int(q.get("days") or 14)),
                               "days": self.health_rows(int(q.get("days") or 14))})
         if path.startswith("/api/agents/code:"):
-            rec = self.coding_agent_detail(path[len("/api/agents/"):].strip("/"))
+            rec = self.coding_agent_detail(urllib.parse.unquote(path[len("/api/agents/"):].strip("/")))
             return self.json({"ok": True, "agent": rec} if rec else {"ok": False, "detail": "no such agent"}, 200 if rec else 404)
         # Exact match above, so this only catches /api/agents/<id>: the detail
         # view, with the FULL result text and the session_id to open its transcript.
@@ -597,11 +599,17 @@ class Handler(*jb_ext.mixins(), PersonalUpdatesMixin, BriefingMixin, AutonomyMix
         # /api/agents/<id>/cancel and /stop: checked before any bare /api/agents/
         # prefix so the suffix can't be swallowed.
         if path.startswith("/api/agents/") and path.rsplit("/", 1)[-1] in ("cancel", "stop"):
-            out, code = self.agent_cancel(path.split("/")[3])
+            aid = urllib.parse.unquote(path.split("/")[3])
+            out, code = self.coding_cancel(aid) if aid.startswith("code:") else self.agent_cancel(aid)
             return self.json(out, code)
         if path == "/api/shutdown":
             self.json({"ok": True})
             def _do_shutdown():
+                try:
+                    import jb_pty
+                    jb_pty.PTY.close_all()
+                except Exception:
+                    pass
                 try:
                     mcp_close_all()
                 except Exception:
@@ -917,7 +925,7 @@ class Handler(*jb_ext.mixins(), PersonalUpdatesMixin, BriefingMixin, AutonomyMix
                 return self.json(self.plugin_call(ident, b.get("tool"), b.get("arguments") or {}))
             except (PluginError, ValueError) as exc:
                 return self.json({"ok": False, "detail": str(exc)}, 400)
-        if path.startswith("/api/coding-agents/") and path.rsplit("/", 1)[-1] in ("send", "keys", "reconcile", "decide", "answer", "model") \
+        if path.startswith("/api/coding-agents/") and path.rsplit("/", 1)[-1] in ("send", "keys", "reconcile", "decide", "answer", "model", "stop", "end", "close", "resize") \
                 or path == "/api/coding-agents/launch":
             try:
                 b = self._json_body() or {}
@@ -934,16 +942,34 @@ class Handler(*jb_ext.mixins(), PersonalUpdatesMixin, BriefingMixin, AutonomyMix
                     return self.json(self.coding_answer(aid, b.get("key"), b.get("text")))
                 if path.endswith("/model"):
                     return self.json(self.coding_set_model(aid, b.get("model")))
+                if path.endswith("/stop"):
+                    out, code = self.coding_cancel(aid)
+                    return self.json(out, code)
+                if path.endswith(("/end", "/close")):
+                    out, code = self.coding_end(aid)
+                    return self.json(out, code)
+                if path.endswith("/resize"):
+                    return self.json(self.coding_resize(aid, b.get("cols"), b.get("rows")))
                 return self.json(self.coding_keys(aid, b.get("keys")))
             except ValueError as exc:
                 return self.json({"ok": False, "detail": str(exc)}, 400)
-        if path == "/api/coding-agents/start":     # the apps' Resume button (and "start a session"): start_coding_session
+        if path == "/api/coding-agents/start":     # start or resume a coding agent: native PTY on this Mac, or remote node
             try:
                 b = self._json_body() or {}
+                if getattr(self.server, "is_lan", False) and str(self.pref("mobile_allow_full")).lower() not in ("1", "true", "yes", "on"):
+                    if str(b.get("permission") or "").lower() == "full":
+                        b["permission"] = "edits"
+                req_host = str(b.get("host") or "").strip().lower()
+                local_host = self._local_host_slug()
+                repo_path = os.path.expanduser(str(b.get("repo") or b.get("cwd") or "").strip())
+                is_local = (not req_host or req_host in (local_host, "mac", "local", "this-mac"))
+                use_pty = is_local and (not repo_path or os.path.isdir(repo_path)) and str(b.get("backend") or "") != "node"
+                if use_pty:
+                    return self.json(self.coding_start_pty(b))
                 msg = self.start_coding_session_tool(b)
                 ok = msg.startswith(("Started", "Resumed", "Queued"))
                 return self.json({"ok": ok, "detail": msg, "started": msg.startswith(("Started", "Resumed"))}, 200 if ok else 400)
-            except (ValueError, TypeError) as exc:
+            except (ValueError, TypeError, OSError) as exc:
                 return self.json({"ok": False, "detail": str(exc)}, 400)
         if path in ("/api/coding-agents/event", "/api/coding-agents/ping", "/api/proactive", "/api/shopping",
                     "/api/personal/health") or path.startswith(("/api/proactive/undo/", "/api/proactive/approve/")):

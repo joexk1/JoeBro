@@ -374,6 +374,10 @@ def brief(store, key, budget=BRIEF_TOKENS):
     global), hard-capped at `budget` tokens. Reading it does not reinforce.
     Returns (markdown, facts, tokens). A project brief never includes `user`."""
     _tables(store)
+    if key and key not in RESERVED and os.path.isabs(key) and os.path.exists(key) and not _active(store, key):
+        real = os.path.realpath(key)
+        if real != key and _active(store, real):
+            key = real
     budget = max(60, min(int(budget or BRIEF_TOKENS), BRIEF_TOKENS))
     info, now = project_info(store, key), time.time()
     head = ("Shared memory (JoeBro) for %s: top facts. memory_recall finds more; memory_remember saves durable facts "

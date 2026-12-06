@@ -49,6 +49,7 @@ extension APIClient {
         var req = URLRequest(url: baseURL.appendingPathComponent("api/mobile/apns"))
         req.httpMethod = "POST"
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        BackendToken.authorize(&req)
         req.httpBody = body
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard let http = resp as? HTTPURLResponse else { throw APIError.badResponse }

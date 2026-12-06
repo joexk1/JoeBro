@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct SidebarView: View {
     @Environment(AppStore.self) private var store
     @State private var agentsExpanded = true
+    @State private var showNewCodingAgent = false
     @State private var chatsExpanded = true
     @State private var workspaceExpanded = UserDefaults.standard.object(forKey: "workspaceExpanded") == nil
         ? true : UserDefaults.standard.bool(forKey: "workspaceExpanded")
@@ -68,11 +69,19 @@ struct SidebarView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
-                    // Coding agents, as conversations (only when there are any)
-                    if !AgentNav.shared.runs.isEmpty {
+                    // Coding agents, as conversations (with 1-click + launcher)
+                    HStack(spacing: 4) {
                         sectionHeader("Coding agents", expanded: $agentsExpanded)
-                        if agentsExpanded { SidebarCodingAgents() }
+                        Spacer(minLength: 0)
+                        Button { showNewCodingAgent = true } label: {
+                            Image(systemName: "plus").font(.jb(10, .semibold)).foregroundStyle(JB.ink3)
+                                .frame(width: 20, height: 20).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 8)
+                        .help("Start or resume a coding agent")
                     }
+                    if agentsExpanded && !AgentNav.shared.runs.isEmpty { SidebarCodingAgents() }
                     // Chats
                     sectionHeader("Chats", expanded: $chatsExpanded)
                     if chatsExpanded {
@@ -173,6 +182,14 @@ struct SidebarView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
 
+        }
+        .sheet(isPresented: $showNewCodingAgent) {
+            NewCodingAgentSheet { startedID in
+                if let startedID {
+                    AgentNav.shared.open(startedID)
+                    store.activeTab = .chat
+                }
+            }
         }
         .sheet(item: $renameTarget) { session in
             VStack(spacing: 14) {

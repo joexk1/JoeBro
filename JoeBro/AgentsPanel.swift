@@ -74,7 +74,18 @@ struct AgentsPanel: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         .task { await poll() }
-        .sheet(isPresented: $showNewAgent) { NewCodingAgentSheet { Task { await load() } } }
+        .sheet(isPresented: $showNewAgent) {
+            NewCodingAgentSheet { startedID in
+                Task {
+                    await load()
+                    if let startedID {
+                        selectedID = startedID
+                        AgentNav.shared.open(startedID)
+                        store.activeTab = .chat
+                    }
+                }
+            }
+        }
         .onChange(of: kind) { Task { await load() } }
     }
 
@@ -248,6 +259,15 @@ struct AgentsPanel: View {
                 } else if run.kind == "coding" && Self.isOpenSession(run) {
                     Button { AgentNav.shared.open(run.id); store.activeTab = .chat } label: { Text("Open chat") }
                         .buttonStyle(.jbSecondary)
+                    Button("End") {
+                        Task {
+                            cancelNote = try? await APIClient.shared.codingEnd(id: run.id)
+                            await load()
+                            await AgentNav.shared.refresh()
+                        }
+                    }
+                    .buttonStyle(.jbGhost)
+                    .help("Terminate this coding agent session")
                 }
                 if !run.sessionID.isEmpty && run.kind != "coding" {
                     Button { store.select(run.sessionID) } label: { Text("Open chat") }
@@ -276,10 +296,50 @@ struct AgentsPanel: View {
     private func resume(_ run: AgentRun) async {
         resuming = true; resumeNote = nil
         defer { resuming = false }
+        let hostLower = run.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isLocalMac = hostLower.isEmpty || hostLower == "mac" || hostLower == "this-mac" || hostLower == "local"
+            || (Flavor.isPersonal && !Flavor.deviceName.isEmpty && hostLower == Flavor.deviceName.lowercased())
+        if Flavor.isPersonal && isLocalMac && !run.cwd.isEmpty {
+            do {
+                let harness = run.harness.isEmpty ? "claude" : run.harness
+                let hostSlug = (hostLower.isEmpty || hostLower == "this-mac" || hostLower == "local" || hostLower == Flavor.deviceName.lowercased())
+                    ? "mac" : hostLower
+                let sess = try LocalPtyManager.shared.spawn(
+                    harness: harness,
+                    cwd: run.cwd,
+                    resumeID: run.id,
+                    hostSlug: hostSlug
+                )
+                let resp = try? await APIClient.shared.sendJSON("api/coding-agents/event", body: [
+                    "source": harness,
+                    "host": hostSlug,
+                    "session_id": sess.ptyID,
+                    "event": "start",
+                    "cwd": sess.cwd,
+                    "model": run.model,
+                    "pid": Int(sess.pid),
+                    "pty_id": sess.ptyID,
+                    "term": "joebro-pty",
+                ])
+                let canonicalID = (resp?["id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? sess.agentID
+                LocalPtyManager.shared.linkAgentID(ptyID: sess.ptyID, agentID: canonicalID)
+                await AgentNav.shared.refresh()
+                AgentNav.shared.open(canonicalID); store.activeTab = .chat
+                return
+            } catch {
+                resumeNote = error.localizedDescription
+                return
+            }
+        }
         do {
             let r = try await APIClient.shared.sendJSON("api/coding-agents/start", body: ["resume": run.id])
             guard (r["ok"] as? Bool) == true else { resumeNote = r["detail"] as? String ?? "Couldn't resume"; return }
             if (r["started"] as? Bool) != true { resumeNote = "Queued — it starts when that computer is online"; return }
+            if let startedID = r["agent_id"] as? String, !startedID.isEmpty {
+                await AgentNav.shared.refresh()
+                AgentNav.shared.open(startedID); store.activeTab = .chat
+                return
+            }
             // Claude keeps the session id on --resume; others may report a new one in the same folder.
             for _ in 0..<10 {
                 await AgentNav.shared.refresh()
@@ -294,14 +354,6 @@ struct AgentsPanel: View {
         } catch {
             resumeNote = error.localizedDescription
         }
-    }
-
-    /// Name of the agent/session that spawned `run`, falling back to a short id.
-    private func parentName(_ run: AgentRun, in all: [AgentRun]) -> String {
-        if let p = all.first(where: { $0.id == run.parentID || (!$0.sessionID.isEmpty && $0.sessionID == run.parentID) }) {
-            return p.title.isEmpty ? p.kindLabel : p.title
-        }
-        return String(run.parentID.prefix(8))
     }
 
     /// Children listed right under their parent (when it is in the list); the rest keep order.
@@ -357,13 +409,15 @@ struct AgentsPanel: View {
         }
     }
 
-    /// Poll only while something is live; an idle panel makes no requests.
+    /// Poll adaptively: fast while active with live agents, slow when idle or in background.
     private func poll() async {
         await load()
         while !Task.isCancelled {
             let live: Bool
             if case .loaded(let list) = runs { live = list.contains { $0.live } } else { live = false }
-            try? await Task.sleep(for: .seconds(live ? 3 : 20))
+            let active = NSApp.isActive
+            let delay: Double = active ? (live ? 3 : 20) : (live ? 12 : 45)
+            try? await Task.sleep(for: .seconds(delay))
             if Task.isCancelled { return }
             await load()
         }

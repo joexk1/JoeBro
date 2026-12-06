@@ -65,17 +65,34 @@ def _where(host):
     return (" on " + host) if host else ""
 
 class CodingAgentsMixin:
+    _CODING_TABLE_LOCK = threading.Lock()
+
     def _coding_table(self):
-        self.store.exec("""CREATE TABLE IF NOT EXISTS coding_agents(id TEXT PRIMARY KEY, host TEXT NOT NULL,
-            source TEXT NOT NULL, session_id TEXT NOT NULL, parent TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '',
-            cwd TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, tool_calls INTEGER NOT NULL DEFAULT 0,
-            detail_json TEXT NOT NULL DEFAULT '[]', started REAL NOT NULL, last_activity REAL NOT NULL,
-            pid INTEGER, terminal_json TEXT NOT NULL DEFAULT '{}')""")
-        for col in ("kind TEXT NOT NULL DEFAULT 'coding'", "agent_type TEXT NOT NULL DEFAULT ''", "ends_with_parent INTEGER NOT NULL DEFAULT 0"):
+        if getattr(self.store, "_coding_table_ready", False):
+            return
+        with CodingAgentsMixin._CODING_TABLE_LOCK:
+            if getattr(self.store, "_coding_table_ready", False):
+                return
+            self.store.exec("""CREATE TABLE IF NOT EXISTS coding_agents(id TEXT PRIMARY KEY, host TEXT NOT NULL,
+                source TEXT NOT NULL, session_id TEXT NOT NULL, parent TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '',
+                cwd TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, tool_calls INTEGER NOT NULL DEFAULT 0,
+                detail_json TEXT NOT NULL DEFAULT '[]', started REAL NOT NULL, last_activity REAL NOT NULL,
+                pid INTEGER, terminal_json TEXT NOT NULL DEFAULT '{}')""")
+            for col in ("kind TEXT NOT NULL DEFAULT 'coding'", "agent_type TEXT NOT NULL DEFAULT ''",
+                        "ends_with_parent INTEGER NOT NULL DEFAULT 0", "last_seq INTEGER NOT NULL DEFAULT 0"):
+                try:
+                    self.store.exec("ALTER TABLE coding_agents ADD COLUMN " + col)
+                except Exception:
+                    pass
             try:
-                self.store.exec("ALTER TABLE coding_agents ADD COLUMN " + col)
+                setattr(self.store, "_coding_table_ready", True)
             except Exception:
                 pass
+
+    def _local_host_slug(self):
+        import socket
+        name = (socket.gethostname() or "mac").split(".")[0].lower()
+        return re.sub(r"[^a-z0-9-]", "-", name)[:30].strip("-") or "mac"
 
     def coding_event(self, ev):
         """One normalised hook event from joebro-agent-report."""
@@ -96,6 +113,15 @@ class CodingAgentsMixin:
             raise ValueError("subagent events need parent_session_id")
         now = time.time()
         row = self.store.one("SELECT * FROM coding_agents WHERE id=?", (aid,))
+        ev_seq = int(ev.get("event_seq") or 0)
+        if row:
+            prev_seq = int(row.get("last_seq") or 0)
+            # Ignore stale out-of-order background hook POSTs (except explicit start/end).
+            if ev_seq and prev_seq and ev_seq < prev_seq and kind not in ("start", "end"):
+                return {"ok": True, "id": aid, "status": row["status"], "kind": row.get("kind") or "coding", "stale": True}
+            # Don't let a late tool_done/stop resurrect a session that just ended.
+            if row["status"] == "ended" and kind not in ("start", "prompt") and (now - float(row.get("last_activity") or 0)) < 30:
+                return {"ok": True, "id": aid, "status": "ended", "kind": row.get("kind") or "coding", "ignored": True}
         if row and row.get("kind") == "subagent":
             is_sub = True
         detail = json.loads(row["detail_json"]) if row else []
@@ -159,9 +185,13 @@ class CodingAgentsMixin:
         cwd = str(ev.get("cwd") or (row or {}).get("cwd") or "")[:300]
         name = _clip(ev.get("name"), 80) or (row or {}).get("name") or (os.path.basename(cwd.rstrip("/")) or SOURCES[source])
         model = _clip(ev.get("model"), 60) or (row or {}).get("model") or ""
-        term = {k: str(ev[k])[:200] for k in ("kitty_window_id", "kitty_listen_on", "tmux_pane", "term") if ev.get(k)}
-        if row and not term:
-            term = json.loads(row.get("terminal_json") or "{}")
+        term = {k: str(ev[k])[:200] for k in ("pty_id", "kitty_window_id", "kitty_listen_on", "tmux_pane", "term") if ev.get(k)}
+        if row:
+            old_term = json.loads(row.get("terminal_json") or "{}")
+            if not term:
+                term = old_term
+            elif old_term.get("pty_id") and not term.get("pty_id"):
+                term["pty_id"] = old_term["pty_id"]
         sub_kind = "subagent" if is_sub else "coding"
         agent_type = _clip(ev.get("subagent_type"), 40) or (row or {}).get("agent_type") or ""
         if is_sub and not _clip(ev.get("name"), 80) and not (row or {}).get("name"):
@@ -170,14 +200,25 @@ class CodingAgentsMixin:
             prow = self.store.one("SELECT cwd,model FROM coding_agents WHERE id=?", (parent_id,)) or {}
             cwd, model = cwd or prow.get("cwd", ""), model or prow.get("model", "")
         pid = ev.get("pid") if isinstance(ev.get("pid"), int) else (row or {}).get("pid")
+        new_seq = max(ev_seq, int((row or {}).get("last_seq") or 0))
         self.store.exec("""INSERT INTO coding_agents(id,host,source,session_id,parent,name,cwd,model,status,tool_calls,detail_json,
-                started,last_activity,pid,terminal_json,kind,agent_type) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                started,last_activity,pid,terminal_json,kind,agent_type,last_seq) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(id) DO UPDATE SET name=excluded.name,cwd=excluded.cwd,model=excluded.model,status=excluded.status,
                 tool_calls=excluded.tool_calls,detail_json=excluded.detail_json,last_activity=excluded.last_activity,
                 pid=excluded.pid,terminal_json=excluded.terminal_json,parent=excluded.parent,kind=excluded.kind,
-                agent_type=excluded.agent_type""",
+                agent_type=excluded.agent_type,last_seq=excluded.last_seq""",
                         (aid, host, source, sid, parent_id if is_sub else (str(ev.get("parent") or "")[:120] or (row or {}).get("parent") or ""), name, cwd, model, status, tool_calls,
-                         json.dumps(detail, ensure_ascii=False), now, now, pid, json.dumps(term), sub_kind, agent_type))
+                         json.dumps(detail, ensure_ascii=False), now, now, pid, json.dumps(term), sub_kind, agent_type, new_seq))
+        if term.get("pty_id") and not is_sub:
+            try:
+                import jb_pty
+                jb_pty.PTY.link_agent_id(term["pty_id"], aid)
+            except Exception:
+                pass
+            # Retire the initial PTY placeholder row (code:<host>:<source>:<pty_id>) once the real hook session takes over.
+            ph_id = "code:%s:%s:%s" % (host, source, term["pty_id"])
+            if ph_id != aid:
+                self.store.exec("UPDATE coding_agents SET status='ended' WHERE id=? AND status<>'ended'", (ph_id,))
         if is_sub and ev.get("ends_with_parent"):
             self.store.exec("UPDATE coding_agents SET ends_with_parent=1 WHERE id=?", (aid,))
         # Subagents from harnesses that send no stop signal (flagged ends_with_parent) close with the parent's
@@ -244,6 +285,7 @@ class CodingAgentsMixin:
                          "waiting": status == "waiting", "failed": False, "model": r["model"], "cwd": r["cwd"],
                          "started": _iso(r["started"]), "last_activity": _iso(r["last_activity"]),
                          "tool_calls": r["tool_calls"], "detail": detail,
+                         "pid": int(r.get("pid") or 0),
                          "terminal": json.loads(r.get("terminal_json") or "{}")})
         by_id = {n["id"]: n for n in flat}
         subs = [n for n in flat if n["kind"] == "subagent"]
@@ -267,28 +309,7 @@ class CodingAgentsMixin:
 
     def coding_agent_records(self):
         """Nodes in the iOS/Mac agent-registry wire shape (kind=coding)."""
-        recs = []
-        for n in self.coding_nodes():
-            live = n["busy"]
-            sub = n["kind"] == "subagent"
-            label = SOURCES.get(n["source"], n["source"])
-            name = n["name"]
-            if re.match(r"^New session - \d{4}-", name or "") or not name:   # OpenCode's placeholder title
-                name = os.path.basename(str(n["cwd"] or "").rstrip("/")) or label
-            recs.append({
-                "id": n["id"], "kind": n["kind"], "title": ("%s · %s" % (label, name)) if not sub else name,
-                # Still a conversation (open in its terminal): the one rule every list uses for "coding agents as chats".
-                "open": not sub and n["status"] in ("idle", "running", "waiting", "limited"),
-                "agent_type": n["agent_type"], "children": n["children"],
-                "subagent_count": n["subagents"]["total"], "subagent_live": n["subagents"]["live"],
-                "status": n["status"] if n["status"] != "idle" else "done", "limited": n["status"] == "limited", "live": live,
-                "progress": ("Needs you — " if n["waiting"] else "") + (n["detail"][-1] if n["detail"] else _where(n["host"]).strip()),
-                "session_id": "", "model": n["model"], "ref_id": "", "parent_id": n["parent"] or "",
-                "created_at": n["started"], "started_at": n["started"],
-                "finished_at": "" if live else n["last_activity"], "error": "",
-                "cancel_requested": False, "host": n["host"], "source": n["source"], "cwd": n["cwd"],
-                "result": "\n".join(n["detail"][-6:]), "tool_calls": n["tool_calls"]})
-        return recs
+        return self._records_from_nodes(self.coding_nodes())
 
     def _resolve_coding_id(self, aid):
         """Follow a retired pid-placeholder id (code:host:source:pidN) to the real hook-fed
@@ -343,22 +364,60 @@ class CodingAgentsMixin:
 
     def coding_agent_detail(self, aid):
         aid = self._resolve_coding_id(aid)
-        rec = next((r for r in self.coding_agent_records() if r["id"] == aid), None)
+        nodes = self.coding_nodes()
+        node = next((n for n in nodes if n["id"] == aid), None)
+        if not node:
+            return None
+        recs = self._records_from_nodes(nodes)
+        rec = next((r for r in recs if r["id"] == aid), None)
         if not rec:
             return None
-        node = next(n for n in self.coding_nodes() if n["id"] == aid)
         rec["result"] = "\n".join(node["detail"])
-        rec["child_agents"] = [r for r in self.coding_agent_records() if r["parent_id"] == aid]
+        rec["child_agents"] = [r for r in recs if r["parent_id"] == aid]
         rec["messages"] = self._tidy_approvals([m for m in (self._detail_message(line, node["last_activity"]) for line in node["detail"]) if m],
                                                bool(node["waiting"]))
         rec["waiting"] = bool(node["waiting"])
         rec["can_send"] = node["status"] != "ended"
+        rec["can_end"] = node["status"] != "ended"
         rec["available_models"] = self.coding_models_for(node["source"], node.get("model") or "")
         pending = next((d[2:] for d in reversed(node["detail"]) if d.startswith("⏸")), "") if node["waiting"] else ""
         rec["pending_approval"] = pending or ("needs your approval" if node["waiting"] else "")
+        term = node.get("terminal") or {}
+        pty_sess = self._coding_pty(row={"id": aid, "terminal_json": term, "pid": None})
+        rec["is_pty"] = bool(pty_sess or term.get("pty_id"))
+        rec["pty_running"] = bool(pty_sess and pty_sess.running)
+        if pty_sess:
+            rec["branch"] = pty_sess.branch
+            rec["worktree"] = pty_sess.worktree
         # A question or menu on its screen: the apps show it as buttons (only looked for while it waits on you).
         rec["prompt"] = self.coding_prompt(aid) if node["status"] in ("waiting", "running") and node["waiting"] else None
         return rec
+
+    def _records_from_nodes(self, nodes):
+        recs = []
+        for n in nodes:
+            live = n["busy"]
+            sub = n["kind"] == "subagent"
+            label = SOURCES.get(n["source"], n["source"])
+            name = n["name"]
+            if re.match(r"^New session - \d{4}-", name or "") or not name:   # OpenCode's placeholder title
+                name = os.path.basename(str(n["cwd"] or "").rstrip("/")) or label
+            term = n.get("terminal") or {}
+            recs.append({
+                "id": n["id"], "kind": n["kind"], "title": ("%s · %s" % (label, name)) if not sub else name,
+                "open": not sub and n["status"] in ("idle", "running", "waiting", "limited"),
+                "agent_type": n["agent_type"], "children": n["children"],
+                "subagent_count": n["subagents"]["total"], "subagent_live": n["subagents"]["live"],
+                "status": n["status"] if n["status"] != "idle" else "done", "limited": n["status"] == "limited", "live": live,
+                "progress": ("Needs you — " if n["waiting"] else "") + (n["detail"][-1] if n["detail"] else _where(n["host"]).strip()),
+                "session_id": "", "model": n["model"], "ref_id": "", "parent_id": n["parent"] or "",
+                "created_at": n["started"], "started_at": n["started"],
+                "finished_at": "" if live else n["last_activity"], "error": "",
+                "cancel_requested": False, "host": n["host"], "source": n["source"], "cwd": n["cwd"],
+                "pid": int(n.get("pid") or 0),
+                "is_pty": bool(term.get("pty_id")),
+                "result": "\n".join(n["detail"][-6:]), "tool_calls": n["tool_calls"]})
+        return recs
 
     @staticmethod
     def _tidy_approvals(msgs, waiting):
@@ -419,28 +478,232 @@ class CodingAgentsMixin:
                 n["tool_calls"], (n["detail"][-1] if n["detail"] else "-")[:140], n["id"]))
         return "Coding agents:\n" + "\n".join(lines)
 
+    def _coding_pty(self, row):
+        try:
+            import jb_pty
+            return jb_pty.PTY.find_for_row(row)
+        except Exception:
+            return None
+
+    def coding_capabilities(self):
+        """Fast single-call payload for the New Coding Agent UI: installed harnesses, models per harness,
+        recent folders, and linked hosts."""
+        import jb_pty
+        harnesses = jb_pty.PTY.probe_harnesses()
+        models = {h["id"]: self.coding_models_for(h["id"]) for h in harnesses}
+        hosts = []
+        try:
+            hosts = self.night_hosts()
+        except Exception:
+            pass
+        if not hosts:
+            hosts = [{"id": self._local_host_slug(), "label": "This Mac", "up": True}]
+        folders = []
+        seen = set()
+        try:
+            import jb_sharedmem
+            for s in jb_sharedmem.recent_sessions(self.store, None, 40):
+                p = str(s.get("repo") or "").strip()
+                if p and p not in seen and not p.startswith("/tmp/") and "/scratchpad" not in p:
+                    seen.add(p)
+                    folders.append({"path": p, "host": s.get("host") or "", "agent": s.get("agent") or "",
+                                    "branch": s.get("branch") or "", "at": s.get("at") or ""})
+        except Exception:
+            pass
+        self._coding_table()
+        for r in self.store.rows("SELECT DISTINCT cwd, host, source FROM coding_agents WHERE cwd<>'' ORDER BY last_activity DESC LIMIT 30"):
+            p = str(r.get("cwd") or "").strip()
+            if p and p not in seen and not p.startswith("/tmp/") and "/scratchpad" not in p:
+                seen.add(p)
+                folders.append({"path": p, "host": r.get("host") or "", "agent": r.get("source") or "", "branch": "", "at": ""})
+        return {
+            "ok": True,
+            "local_host": self._local_host_slug(),
+            "harnesses": harnesses,
+            "models": models,
+            "hosts": hosts,
+            "folders": folders[:20],
+            "active_ptys": len(jb_pty.PTY.list_sessions()),
+        }
+
+    def coding_start_pty(self, body):
+        """Directly spawn a coding agent in a backend-owned PTY (T3 Code architecture) so macOS & iOS
+        start agents instantaneously without shooting blindly at Kitty/tmux."""
+        import jb_pty
+        self._coding_table()
+        args = body if isinstance(body, dict) else {}
+        harness = str(args.get("agent") or args.get("harness") or "claude").strip().lower()
+        if harness == "any":
+            probed = jb_pty.PTY.probe_harnesses()
+            harness = next((h["id"] for h in probed if h["installed"]), "claude")
+        if harness not in SOURCES:
+            raise ValueError("unknown harness: %s" % harness)
+        repo = str(args.get("repo") or args.get("cwd") or "").strip()
+        resume_id = ""
+        raw_resume = args.get("resume")
+        if isinstance(raw_resume, str) and raw_resume.strip() not in ("", "true", "false"):
+            rid = raw_resume.strip()
+            row = self.store.one("SELECT * FROM coding_agents WHERE id=?", (rid,)) if rid.startswith("code:") else None
+            if not row:
+                row = self.store.one("SELECT * FROM coding_agents WHERE session_id=? ORDER BY last_activity DESC", (rid,))
+            if row:
+                repo = repo or row["cwd"]
+                harness = row["source"] or harness
+                resume_id = row["session_id"]
+            else:
+                try:
+                    import jb_sharedmem
+                    hit = next((x for x in jb_sharedmem.recent_sessions(self.store, None, 50) if x["id"] == rid or x["resume_id"] == rid), None)
+                    if hit:
+                        repo = repo or hit["repo"]
+                        harness = hit["agent"] or harness
+                        resume_id = hit["resume_id"]
+                except Exception:
+                    pass
+                resume_id = resume_id or rid
+        if not repo:
+            raise ValueError("folder path is required")
+        prompt = str(args.get("prompt") or "").strip()
+        model = str(args.get("model") or "").strip()
+        permission = str(args.get("permission") or "edits").strip()
+        worktree = bool(args.get("worktree"))
+        cols = int(args.get("cols") or jb_pty.DEFAULT_COLS)
+        rows = int(args.get("rows") or jb_pty.DEFAULT_ROWS)
+        host = str(args.get("host") or "").strip().lower()
+        local_host = self._local_host_slug()
+        if not host or not HOST_RX.match(host):
+            host = local_host
+
+        store = self.store
+        def _on_pty_exit(sess):
+            now = time.time()
+            aid_to_end = sess.agent_id or ("code:%s:%s:%s" % (host, harness, sess.pty_id))
+            try:
+                store.exec("UPDATE coding_agents SET status='ended', last_activity=? WHERE id=? AND status<>'ended'", (now, aid_to_end))
+                store.exec("UPDATE coding_agents SET status='done', last_activity=? WHERE parent=? AND kind='subagent' AND status IN ('running','waiting')", (now, aid_to_end))
+                from jb_push import WAKE
+                WAKE.set()
+            except Exception:
+                pass
+
+        sess = jb_pty.PTY.spawn(
+            harness=harness,
+            cwd=repo,
+            prompt=prompt,
+            model=model,
+            permission=permission,
+            resume_id=resume_id,
+            worktree=worktree,
+            cols=cols,
+            rows=rows,
+            on_exit=_on_pty_exit,
+        )
+        aid = "code:%s:%s:%s" % (host, harness, sess.pty_id)
+        jb_pty.PTY.link_agent_id(sess.pty_id, aid)
+        now = time.time()
+        name = os.path.basename(sess.cwd.rstrip("/")) or SOURCES[harness]
+        detail = ["› " + _clip(prompt, 4000)] if prompt else []
+        term = {"pty_id": sess.pty_id, "term": "joebro-pty"}
+        self.store.exec("""INSERT OR REPLACE INTO coding_agents(id,host,source,session_id,parent,name,cwd,model,status,tool_calls,detail_json,
+                started,last_activity,pid,terminal_json,kind,agent_type,last_seq) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (aid, host, harness, sess.pty_id, "", name, sess.cwd, model, "running" if prompt else "idle", 0,
+                         json.dumps(detail, ensure_ascii=False), now, now, sess.pid, json.dumps(term), "coding", "", 0))
+        try:
+            from jb_push import WAKE
+            WAKE.set()
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "started": True,
+            "agent_id": aid,
+            "pty_id": sess.pty_id,
+            "pid": sess.pid,
+            "harness": harness,
+            "cwd": sess.cwd,
+            "branch": sess.branch,
+            "worktree": sess.worktree,
+            "detail": "%s %s in %s" % ("Resumed" if resume_id else "Started", SOURCES[harness], sess.cwd),
+        }
+
     def coding_cancel(self, aid):
-        """App 'Stop' on a coding agent: press Escape in exactly its terminal via
-        Agent Control (interrupts the turn, like the user pressing Esc; it never
-        closes the window). Refuses rather than guessing when the terminal
-        can't be matched exactly."""
+        """App 'Stop' on a coding agent: interrupt the current turn (Escape in PTY or Kitty/tmux)."""
         aid = self._resolve_coding_id(aid)
         self._coding_table()
         row = self.store.one("SELECT * FROM coding_agents WHERE id=?", (aid,))
         if not row:
             return {"ok": False, "detail": "no such coding agent"}, 404
+        pty_sess = self._coding_pty(row)
+        if pty_sess and pty_sess.running:
+            try:
+                pty_sess.interrupt()
+            except ValueError as exc:
+                return {"ok": False, "detail": str(exc)}, 409
+            self.coding_event({"source": row["source"], "host": row["host"], "session_id": row["session_id"],
+                               "event": "stop", "text": "interrupted from JoeBro"})
+            return {"ok": True, "detail": "Interrupted"}, 200
         try:
             term = self._coding_terminal(row)
         except ValueError as exc:
             return {"ok": False, "detail": str(exc)}, 409
         if not term:
-            return {"ok": False, "detail": "Couldn't match that agent to exactly one controllable terminal (it must run in Kitty or tmux)."}, 409
+            return {"ok": False, "detail": "Couldn't match that agent to a controllable terminal."}, 409
         sent = self._agent_control("agent_send_keys", {"session_id": term["session_id"], "host": row["host"], "keys": "escape"})
         if sent.get("error"):
             return {"ok": False, "detail": str(sent["error"])[:300]}, 502
         self.coding_event({"source": row["source"], "host": row["host"], "session_id": row["session_id"],
                            "event": "stop", "text": "interrupted from JoeBro"})
         return {"ok": True, "detail": "Interrupted"}, 200
+
+    def coding_end(self, aid):
+        """Cleanly terminate and close a coding agent session (PTY SIGTERM->SIGKILL, or external terminal/PID),
+        and mark it ended in SQLite immediately."""
+        aid = self._resolve_coding_id(aid)
+        self._coding_table()
+        row = self.store.one("SELECT * FROM coding_agents WHERE id=?", (aid,))
+        if not row:
+            return {"ok": False, "detail": "no such coding agent"}, 404
+        ended_how = "marked ended"
+        pty_sess = self._coding_pty(row)
+        if pty_sess:
+            pty_sess.close(grace_s=1.5)
+            ended_how = "closed PTY"
+        else:
+            # External terminal: try sending Ctrl+C / Ctrl+D via Agent Control, or SIGTERM local PID if owned.
+            try:
+                term = self._coding_terminal(row)
+            except Exception:
+                term = None
+            if term:
+                try:
+                    self._agent_control("agent_send_keys", {"session_id": term["session_id"], "host": row["host"], "keys": "ctrl+c"})
+                    ended_how = "signalled terminal"
+                except Exception:
+                    pass
+            elif row.get("pid") and row.get("host") == self._local_host_slug():
+                try:
+                    import signal as _sig
+                    os.kill(int(row["pid"]), _sig.SIGTERM)
+                    ended_how = "signalled process"
+                except OSError:
+                    pass
+        now = time.time()
+        self.store.exec("UPDATE coding_agents SET status='ended', last_activity=? WHERE id=?", (now, aid))
+        self.store.exec("UPDATE coding_agents SET status='done', last_activity=? WHERE parent=? AND kind='subagent' AND status IN ('running','waiting')", (now, aid))
+        try:
+            from jb_push import WAKE
+            WAKE.set()
+        except Exception:
+            pass
+        return {"ok": True, "id": aid, "status": "ended", "detail": "Session ended (%s)" % ended_how}, 200
+
+    def coding_resize(self, aid, cols, rows):
+        row = self._coding_row(aid)
+        pty_sess = self._coding_pty(row)
+        if not pty_sess or not pty_sess.running:
+            raise ValueError("this agent is not running in a JoeBro PTY")
+        pty_sess.resize(cols, rows)
+        return {"ok": True, "cols": pty_sess.cols, "rows": pty_sess.rows}
 
     # ------------------------------------------------------------------ open-in-terminal reconcile
     def _agent_control(self, tool, args, timeout_ok=True):
@@ -495,9 +758,22 @@ class CodingAgentsMixin:
         rows.sort(key=lambda r: (str(r.get("session_id") or "").startswith("pid"), -(r.get("last_activity") or 0)))
         ended = adopted = 0
         claimed, matched_rows = set(), set()
+        # Pass 0: JoeBro-owned PTY sessions on THIS host are reconciled directly against jb_pty.PTY (never need Kitty/tmux).
+        # Remote-host PTYs (e.g. macOS LocalPtyManager talking to a Pi backend) fall through to Pass 1 (PID match).
+        local_host = self._local_host_slug()
+        for row in rows:
+            term = json.loads(row.get("terminal_json") or "{}")
+            if term.get("pty_id"):
+                sess = self._coding_pty(row)
+                if sess and sess.running:
+                    matched_rows.add(row["id"])
+                elif row["host"] == local_host:
+                    self.store.exec("UPDATE coding_agents SET status='ended' WHERE id=?", (row["id"],))
+                    ended += 1
+                    matched_rows.add(row["id"])
         # Pass 1: exact matches (claude_session_id or PID) so one live terminal never keeps exited child runs alive.
         for row in rows:
-            if row["host"] in down:
+            if row["host"] in down or row["id"] in matched_rows:
                 continue
             hit = next((s for s in sessions if id(s) not in claimed and s.get("host") == row["host"]
                         and self._exact_match(row, s)), None)
@@ -583,8 +859,12 @@ class CodingAgentsMixin:
         # A controllable terminal gets it typed in, exactly as if you typed it (Claude Code/Codex queue it
         # themselves while busy). Nothing is logged here: the agent's own prompt hook reports it when it
         # actually takes it, so the feed order and "queued" stay true. Waiting on an approval: never typed.
-        typeable = not live or (row["source"] in ("claude", "codex") and row["status"] == "running")
+        typeable = not live or (row["source"] in ("claude", "codex", "agy") and row["status"] == "running")
         if mode in ("auto", "terminal") and typeable:
+            pty_sess = self._coding_pty(row)
+            if pty_sess and pty_sess.running:
+                pty_sess.write_text(text, press_enter=True)
+                return {"ok": True, "delivered": "terminal", "via": "pty"}
             try:
                 term = self._coding_terminal(row)
             except ValueError:          # Agent Control is off or unreachable: queue for the hooks instead
@@ -599,7 +879,7 @@ class CodingAgentsMixin:
                     # The agent's own prompt hook reports the typed message: logging it here too duplicated it.
                     return {"ok": True, "delivered": "terminal"}
             if mode == "terminal":
-                raise ValueError("this agent isn't in a controllable Kitty/tmux terminal")
+                raise ValueError("this agent isn't in a controllable PTY, Kitty, or tmux terminal")
         mid = "cin_" + os.urandom(5).hex()
         self.store.exec("INSERT INTO coding_inbox(id,agent_id,text,sender,created_at) VALUES(?,?,?,?,?)",
                         (mid, aid, text[:4000], sender, time.time()))
@@ -626,19 +906,23 @@ class CodingAgentsMixin:
             # OpenCode's plugin applies a queued /model directive on its next prompt (and reports back).
             res = self.coding_send(row["id"], "/model " + model, sender="app", mode="queue")
         else:
-            # Claude Code, Codex, and Antigravity take `/model <model>` in their idle Kitty/tmux terminal.
+            # Claude Code, Codex, and Antigravity take `/model <model>` in their idle PTY / Kitty / tmux terminal.
             res = self.coding_send(row["id"], "/model " + model, sender="app", mode="terminal")
-        self.store.exec("UPDATE coding_agents SET model=? WHERE id=?", (model, row["id"]))
+            self.store.exec("UPDATE coding_agents SET model=? WHERE id=?", (model, row["id"]))
         return dict(res, model=model, id=row["id"])
 
     def coding_keys(self, aid, keys):
         row = self._coding_row(aid)
-        allowed = {"escape", "enter", "ctrl+c", "y", "n", "tab", "up", "down", "1", "2", "3", "shift+tab"}
+        allowed = {"escape", "enter", "ctrl+c", "ctrl+d", "y", "n", "tab", "up", "down", "left", "right", "1", "2", "3", "shift+tab"}
         if str(keys).lower() not in allowed:
             raise ValueError("keys must be one of: " + ", ".join(sorted(allowed)))
+        pty_sess = self._coding_pty(row)
+        if pty_sess and pty_sess.running:
+            pty_sess.send_keys(str(keys).lower())
+            return {"ok": True, "via": "pty"}
         term = self._coding_terminal(row)
         if not term:
-            raise ValueError("this agent isn't in a controllable Kitty/tmux terminal")
+            raise ValueError("this agent isn't in a controllable PTY, Kitty, or tmux terminal")
         r = self._agent_control("agent_send_keys", {"session_id": term["session_id"], "host": row["host"], "keys": str(keys).lower()})
         if r.get("error"):
             raise ValueError(str(r["error"])[:300])
@@ -646,7 +930,15 @@ class CodingAgentsMixin:
 
     def coding_screen(self, aid, lines=60):
         row = self._coding_row(aid)
-        term = self._coding_terminal(row)
+        pty_sess = self._coding_pty(row)
+        if pty_sess:
+            return {"ok": True, "source": "pty", "screen": pty_sess.screen_text(lines),
+                    "running": pty_sess.running, "exit_code": pty_sess.exit_code}
+        term = None
+        try:
+            term = self._coding_terminal(row)
+        except Exception:
+            term = None
         if not term:
             node = next((n for n in self.coding_nodes() if n["id"] == aid), {})
             return {"ok": True, "source": "hooks", "lines": node.get("detail") or []}
@@ -746,7 +1038,7 @@ class CodingAgentsMixin:
     _PROMPT_CACHE = {}
     _PROMPT_CACHE_LOCK = threading.Lock()
 
-    def coding_prompt(self, aid, row=None):
+    def coding_prompt(self, aid, row=None, term=None):
         """The menu the agent is showing right now (cached briefly at module scope so
         overlapping detail polls across devices share one terminal scrape)."""
         now = time.time()
@@ -757,10 +1049,14 @@ class CodingAgentsMixin:
         row = row or self._coding_row(aid)
         menu = None
         try:
-            term = self._coding_terminal(row)
-            if term:
-                r = self._agent_control("agent_get_screen", {"session_id": term["session_id"], "host": row["host"], "lines": 45, "clear_ansi": True})
-                menu = self.parse_menu(r.get("screen") or r.get("text") or "")
+            pty_sess = self._coding_pty(row)
+            if pty_sess and pty_sess.running:
+                menu = self.parse_menu(pty_sess.screen_text(lines=45))
+            else:
+                term = term or self._coding_terminal(row)
+                if term:
+                    r = self._agent_control("agent_get_screen", {"session_id": term["session_id"], "host": row["host"], "lines": 45, "clear_ansi": True})
+                    menu = self.parse_menu(r.get("screen") or r.get("text") or "")
         except Exception:
             menu = None
         with self._PROMPT_CACHE_LOCK:
@@ -775,12 +1071,13 @@ class CodingAgentsMixin:
         unnumbered menu), optionally typing free text for a "Type something" option.
         Returns the next menu, if one follows (multi-question forms, the review screen)."""
         row = self._coding_row(aid)
-        term = self._coding_terminal(row)
-        if not term:
-            raise ValueError("this agent isn't in a controllable Kitty/tmux terminal")
+        pty_sess = self._coding_pty(row)
+        term = None if (pty_sess and pty_sess.running) else self._coding_terminal(row)
+        if not (pty_sess and pty_sess.running) and not term:
+            raise ValueError("this agent isn't in a controllable PTY, Kitty, or tmux terminal")
         with self._PROMPT_CACHE_LOCK:
             self._PROMPT_CACHE.pop(aid, None)
-        menu = self.coding_prompt(aid, row)
+        menu = self.coding_prompt(aid, row, term=term)
         if not menu:
             if text:      # no menu up: a plain reply
                 return self.coding_send(aid, text, "app")
@@ -791,7 +1088,12 @@ class CodingAgentsMixin:
             opt = next((o for o in menu["options"] if o["freeform"]), None)
         if not opt:
             raise ValueError("no such option")
-        send = lambda k: self._agent_control("agent_send_keys", {"session_id": term["session_id"], "host": row["host"], "keys": k})
+        if pty_sess and pty_sess.running:
+            def send(k):
+                pty_sess.send_keys(k)
+                return {}
+        else:
+            send = lambda k: self._agent_control("agent_send_keys", {"session_id": term["session_id"], "host": row["host"], "keys": k})
         if menu["numbered"]:
             r = send(opt["key"])
         else:
@@ -805,7 +1107,11 @@ class CodingAgentsMixin:
             raise ValueError(str(r["error"])[:300])
         if opt["freeform"] and text:
             time.sleep(0.4)
-            r = self._agent_control("agent_send_input", {"session_id": term["session_id"], "host": row["host"], "text": text, "press_enter": True})
+            if pty_sess and pty_sess.running:
+                pty_sess.write_text(text, press_enter=True)
+                r = {}
+            else:
+                r = self._agent_control("agent_send_input", {"session_id": term["session_id"], "host": row["host"], "text": text, "press_enter": True})
             if r.get("error"):
                 raise ValueError(str(r["error"])[:300])
         # Logged like a typed message (the agent's hooks don't report menu picks), shown as "Answered: …".
@@ -817,7 +1123,7 @@ class CodingAgentsMixin:
         time.sleep(0.7)
         with self._PROMPT_CACHE_LOCK:
             self._PROMPT_CACHE.pop(aid, None)
-        nxt = self.coding_prompt(aid, row)
+        nxt = self.coding_prompt(aid, row, term=term)
         if not nxt and row["status"] == "waiting":
             # Answered: back to work (the agent's next hook confirms it).
             self.store.exec("UPDATE coding_agents SET status='running' WHERE id=? AND status='waiting'", (aid,))
@@ -834,7 +1140,7 @@ class CodingAgentsMixin:
         if self.pref("coding_approval_push") == "off":
             return
         term = json.loads(row.get("terminal_json") or "{}")
-        actionable = bool(term.get("kitty_window_id") or term.get("tmux_pane"))
+        actionable = bool(term.get("pty_id") or term.get("kitty_window_id") or term.get("tmux_pane"))
         detail = json.loads(row.get("detail_json") or "[]")
         what = next((d[2:] for d in reversed(detail) if d.startswith("⏸")), "") or "needs your approval"
         title = "%s%s needs you" % (SOURCES.get(row["source"], row["source"]), _where(row["host"]))
@@ -887,18 +1193,27 @@ class CodingAgentsMixin:
         if not row or row["status"] != "waiting" or time.time() - d["created_at"] > 180:
             self.store.exec("UPDATE coding_decisions SET applied_at=?, result='expired' WHERE agent_id=?", (time.time(), aid))
             return {"ok": True, "applied": False, "detail": "the prompt is gone"}
-        term = self._coding_terminal(row)
-        if not term:
-            return {"ok": True, "applied": False, "pending": True, "detail": "terminal not reachable yet; will retry"}
-        r = self._agent_control("agent_get_screen", {"session_id": term["session_id"], "host": row["host"], "lines": 30, "clear_ansi": True})
-        screen = str(r.get("screen") or r.get("text") or "")
-        if not self.APPROVAL_RX.search(screen[-2500:]):
-            return {"ok": True, "applied": False, "pending": True, "detail": "no approval prompt on screen yet; will retry"}
-        approve = d["decision"] == "approve"
-        key = ("y" if row["source"] == "codex" else "enter") if approve else "escape"
-        r = self._agent_control("agent_send_keys", {"session_id": term["session_id"], "host": row["host"], "keys": key})
-        if r.get("error"):
-            return {"ok": False, "applied": False, "detail": str(r["error"])[:200]}
+        pty_sess = self._coding_pty(row)
+        if pty_sess and pty_sess.running:
+            screen = pty_sess.screen_text(lines=30)
+            if not self.APPROVAL_RX.search(screen[-2500:]):
+                return {"ok": True, "applied": False, "pending": True, "detail": "no approval prompt on screen yet; will retry"}
+            approve = d["decision"] == "approve"
+            key = ("y" if row["source"] == "codex" else "enter") if approve else "escape"
+            pty_sess.send_keys(key)
+        else:
+            term = self._coding_terminal(row)
+            if not term:
+                return {"ok": True, "applied": False, "pending": True, "detail": "terminal not reachable yet; will retry"}
+            r = self._agent_control("agent_get_screen", {"session_id": term["session_id"], "host": row["host"], "lines": 30, "clear_ansi": True})
+            screen = str(r.get("screen") or r.get("text") or "")
+            if not self.APPROVAL_RX.search(screen[-2500:]):
+                return {"ok": True, "applied": False, "pending": True, "detail": "no approval prompt on screen yet; will retry"}
+            approve = d["decision"] == "approve"
+            key = ("y" if row["source"] == "codex" else "enter") if approve else "escape"
+            r = self._agent_control("agent_send_keys", {"session_id": term["session_id"], "host": row["host"], "keys": key})
+            if r.get("error"):
+                return {"ok": False, "applied": False, "detail": str(r["error"])[:200]}
         self.store.exec("UPDATE coding_decisions SET applied_at=?, result=? WHERE agent_id=?", (time.time(), key, aid))
         self.coding_event({"source": row["source"], "host": row["host"], "session_id": row["session_id"],
                            "event": "prompt" if approve else "stop",
@@ -953,7 +1268,7 @@ class CodingAgentsMixin:
         aid = "code:%s:%s:%s" % (host, source, body.get("session_id")) if body.get("session_id") else ""
         if aid and self.store.one("SELECT 1 AS x FROM coding_agents WHERE id=?", (aid,)):
             row = self.store.one("SELECT detail_json FROM coding_agents WHERE id=?", (aid,))
-            detail = (json.loads(row["detail_json"] or "[]") + ["📣 " + message[:200]])[-14:]
+            detail = (json.loads(row["detail_json"] or "[]") + ["📣 " + message[:200]])[-60:]
             self.store.exec("UPDATE coding_agents SET detail_json=? WHERE id=?", (json.dumps(detail, ensure_ascii=False), aid))
         delivery = self.notify(message, title="🤖 " + title, kind="coding", source=aid or sender)
         return {"ok": True, "delivered": bool(isinstance(delivery, dict) and delivery.get("delivered", True)), "title": title}
@@ -1043,7 +1358,7 @@ def coding_loop(server):
             except Exception:
                 pass
             has_active = bool(server.store.one("SELECT 1 AS x FROM coding_agents WHERE status IN ('running','waiting') LIMIT 1"))
-            reconcile_gap = 90 if has_active else 300
+            reconcile_gap = 20 if has_active else 30
             if now - last_reconcile > reconcile_gap and server.store.one("SELECT 1 AS x FROM coding_agents WHERE status<>'ended' LIMIT 1"):
                 last_reconcile = now
                 try:
@@ -1065,6 +1380,7 @@ def island_loop(server):
     pusher = jb_push.LiveActivityPusher(server.store)
     time.sleep(5)
     while True:
+        idle = True
         try:
             if jb_push.has_activities(server.store) or jb_push.has_start_tokens(server.store):
                 h = Handler.__new__(Handler)
@@ -1073,12 +1389,14 @@ def island_loop(server):
                     pusher.scene = h.pref("island_scene") or None
                 except Exception:
                     pass
-                pusher.tick(island_state(h))
+                runs = island_state(h)
+                idle = not runs
+                pusher.tick(runs)
             else:
                 pusher.last_sig, pusher.started = None, None
         except Exception:
             pass
-        jb_push.WAKE.wait(2)
+        jb_push.WAKE.wait(10 if idle else 2)
         jb_push.WAKE.clear()
 
 

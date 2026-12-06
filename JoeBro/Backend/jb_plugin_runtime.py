@@ -83,7 +83,7 @@ def serve_python(pdir, manifest, rt, proto):
                 raise ValueError("method not found")
             out = {"jsonrpc": "2.0", "id": req["id"], "result": result}
         except Exception as exc:
-            out = {"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32000, "message": str(exc)[:500]}}
+            out = {"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32601 if str(exc) == "method not found" else -32000, "message": str(exc)[:500]}}
         proto.write(json.dumps(out) + "\n")
         proto.flush()
 

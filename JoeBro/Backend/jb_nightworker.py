@@ -97,6 +97,8 @@ def agent_argv(agent, prompt, model="", budget=0, commands=None, resume_id="", p
             argv += ["--resume", resume_id]
         elif resume_id and agent == "opencode":
             argv += ["--session", resume_id]
+        elif resume_id and agent == "codex":
+            argv = argv[:2] + ["resume", resume_id] + argv[2:]
     return argv
 
 
@@ -110,20 +112,28 @@ PERMISSION_FLAGS = {
 
 
 def session_argv(agent, prompt="", model="", resume_id="", commands=None, permission=""):
-    """An interactive session (for tmux/kitty): native resume when an id is known."""
+    """An interactive session (for PTY/tmux/kitty): native resume when an id is known."""
     argv = list((commands or {}).get(agent + "_session") or INTERACTIVE.get(agent) or [])
     if not argv:
         raise ValueError("unknown agent: %s" % agent)
-    argv += PERMISSION_FLAGS.get(agent, {}).get(permission or "", [])
-    if resume_id:
-        argv += [a.replace("{id}", resume_id) for a in RESUME[agent]] if agent in RESUME else []
-    if model and agent in MODEL_FLAG:
-        argv += [MODEL_FLAG[agent], model]
+    if agent == "codex" and resume_id:
+        argv += PERMISSION_FLAGS.get(agent, {}).get(permission or "", [])
+        if model and agent in MODEL_FLAG:
+            argv += [MODEL_FLAG[agent], model]
+        argv += ["resume", resume_id]
+    else:
+        argv += PERMISSION_FLAGS.get(agent, {}).get(permission or "", [])
+        if resume_id:
+            argv += [a.replace("{id}", resume_id) for a in RESUME[agent]] if agent in RESUME else []
+        if model and agent in MODEL_FLAG:
+            argv += [MODEL_FLAG[agent], model]
     if prompt:
         if agent == "opencode":
             argv += ["--prompt", prompt]
         elif agent == "agy":
             argv += ["--prompt-interactive", prompt]
+        elif prompt.startswith("-"):
+            argv += ["--", prompt]
         else:
             argv += [prompt]
     return argv
@@ -294,6 +304,8 @@ def tmux_launch(name, cwd, argv, env=None):
     tmux = shutil.which("tmux")
     if not tmux:
         raise ValueError("tmux is not installed on this computer")
+    if subprocess.run([tmux, "has-session", "-t", name], capture_output=True).returncode == 0:
+        name = "%s-%s" % (name, os.urandom(2).hex())
     cmd = [tmux, "new-session", "-d", "-s", name, "-c", cwd]
     for k, v in (env or {}).items():
         cmd += ["-e", "%s=%s" % (k, v)]
@@ -319,14 +331,19 @@ def run_agent_tmux(name, argv, cwd, max_minutes=60, env=None, stop=None, log_pat
     tmp = tempfile.mkdtemp(prefix="jb-node-")
     log = log_path or os.path.join(tmp, "out.log")
     exitf, pidf, script = os.path.join(tmp, "exit"), os.path.join(tmp, "pid"), os.path.join(tmp, "run.sh")
+    if subprocess.run([tmux, "has-session", "-t", name], capture_output=True).returncode == 0:
+        name = "%s-%s" % (name, os.urandom(2).hex())
     with open(script, "w") as f:
         f.write("#!/bin/bash\necho $$ > %s\n%s </dev/null 2>&1 | tee %s\necho ${PIPESTATUS[0]} > %s\n"
                 % (shlex.quote(pidf), " ".join(shlex.quote(a) for a in argv), shlex.quote(log), shlex.quote(exitf)))
     cmd = [tmux, "new-session", "-d", "-s", name, "-c", cwd]
     for k, v in (env or {}).items():
         cmd += ["-e", "%s=%s" % (k, v)]
+    if sys.platform.startswith("linux") and os.environ.get("INVOCATION_ID") and shutil.which("systemd-run"):
+        cmd = ["systemd-run", "--user", "--scope", "--quiet", "--collect"] + cmd
     p = subprocess.run(cmd + ["bash", script], capture_output=True, text=True, timeout=20)
     if p.returncode != 0:
+        shutil.rmtree(tmp, ignore_errors=True)
         return {"exit": 127, "output": "tmux could not start: " + (p.stderr or p.stdout).strip()[:200], "timed_out": False,
                 "stopped": False, "duration_s": 0}
     timed_out = stopped = False
@@ -337,10 +354,24 @@ def run_agent_tmux(name, argv, cwd, max_minutes=60, env=None, stop=None, log_pat
         elif stop is not None and stop.is_set():
             stopped = True
         if timed_out or stopped:
+            pgid = None
             try:
-                os.killpg(int(open(pidf).read().strip()), signal.SIGKILL)
+                pgid = int(open(pidf).read().strip())
             except (OSError, ValueError):
                 pass
+            if pgid:
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except OSError:
+                    pass
+                grace_end = time.time() + 3.0
+                while time.time() < grace_end and not os.path.exists(exitf):
+                    time.sleep(0.15)
+                if not os.path.exists(exitf):
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except OSError:
+                        pass
             break
         if subprocess.run([tmux, "has-session", "-t", name], capture_output=True).returncode != 0 and not os.path.exists(exitf):
             time.sleep(0.5)             # the session ended without an exit file (killed by hand)
