@@ -21,20 +21,33 @@ struct SettingsView: View {
     @State private var requestingCalendar = false
     @State private var cloakMode = true
 
-    @State private var section: SettingsSection = .general
+    #if DEBUG
+    // `-JoeBroSettingsSection <case>` opens a tab (README screenshots).
+    @State private var section: SettingsSection = {
+        let a = ProcessInfo.processInfo.arguments
+        return a.firstIndex(of: "-JoeBroSettingsSection").flatMap { a.indices.contains($0 + 1) ? SettingsSection(rawValue: a[$0 + 1]) : nil } ?? .models
+    }()
+    #else
+    @State private var section: SettingsSection = .models
+    #endif
 
     var body: some View {
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
-                ForEach(SettingsSection.allCases) { item in
+                ForEach(SettingsSection.visible) { item in
                     Button {
                         withAnimation(JB.snap) { section = item }
                     } label: {
                         HStack(spacing: 10) {
-                            Image(systemName: item.icon)
-                                .font(.system(size: 13, weight: .regular))
-                                .frame(width: 18)
-                                .foregroundStyle(section == item ? JB.ink : JB.ink3)
+                            Group {
+                                if item == .models || item == .personalAgent {
+                                    JoeBroJ().fill(section == item ? JB.ink : JB.ink3).frame(width: 13, height: 13)
+                                } else {
+                                    Image(systemName: item.icon).font(.system(size: 13, weight: .regular))
+                                        .foregroundStyle(section == item ? JB.ink : JB.ink3)
+                                }
+                            }
+                            .frame(width: 18)
                             Text(item.title)
                                 .font(.jb(13, section == item ? .medium : .regular))
                                 .foregroundStyle(section == item ? JB.ink : JB.ink2)
@@ -58,13 +71,15 @@ struct SettingsView: View {
 
             Group {
                 switch section {
-                case .general: generalTab
-                case .appearance: appearanceTab
+                case .connected: ConnectedFeaturesTab(onOpenIntegrations: { section = .integrations }, onOpenMobile: { section = .mobile })
+                case .substrate: SubstrateSettingsTab()
+                case .personalAgent: agentsTab
                 case .models: ModelsSettingsTab()
-                case .agents: agentsTab
+                case .appearance: appearanceTab
                 case .mobile: MobileSettingsTab()
                 case .integrations: integrationsTab
-                case .messageBot: MessageBotTab()
+                case .harnesses: HarnessSignInTab()
+                case .general: generalTab
                 case .advanced: advancedTab
                 }
             }
@@ -121,6 +136,9 @@ struct SettingsView: View {
     private var agentsTab: some View {
         @Bindable var store = store
         return Form {
+            Section("Face") {
+                PersonalAgentColorRow()
+            }
             Section("Documents") {
                 Toggle("Require approval for AI edits", isOn: $store.requireDocApproval)
             }
@@ -174,12 +192,8 @@ struct SettingsView: View {
                     LabeledContent("Status", value: "Not connected")
                 }
                 Button("Add email account…") { showEmailSheet = true }
-                Picker("Emails to load", selection: $emailLoadCount) {
-                    Text("All").tag(0)
-                    Text("50").tag(50)
-                    Text("100").tag(100)
-                    Text("200").tag(200)
-                    Text("500").tag(500)
+                LabeledContent("Emails to load") {
+                    JBSelect($emailLoadCount, [(0, "All"), (50, "50"), (100, "100"), (200, "200"), (500, "500")])
                 }
                 .pickerStyle(.menu)
             }
@@ -214,7 +228,6 @@ struct SettingsView: View {
         .sheet(isPresented: $showEmailSheet) {
             EmailConnectionSheet {
                 await loadIntegrationStatus()
-                store.prefetchEmail()
             }
         }
         .sheet(isPresented: $showCalDAVSheet) {
@@ -234,6 +247,18 @@ struct SettingsView: View {
                 SecureField("Bearer token (remote backend only)", text: $backendToken)
                     .font(.jb(12))
                     .onChange(of: backendToken) { _, v in BackendToken.save(v) }
+            }
+            Section("Updates") {
+                Toggle("Check automatically", isOn: Binding(
+                    get: { autoUpdate },
+                    set: { autoUpdate = $0; updater.automaticallyChecksForUpdates = $0 }
+                ))
+                HStack {
+                    Button("Check for updates…") { updater.checkForUpdates() }
+                        .disabled(!updater.canCheckForUpdates)
+                    Spacer()
+                    Text(appVersionString).font(.jb(11)).foregroundStyle(JB.ink3)
+                }
             }
         }
         .formStyle(.grouped)
@@ -311,13 +336,7 @@ struct SettingsView: View {
                 }
             }
             Section("Backdrop") {
-                Picker("Backdrop", selection: $look.backdrop) {
-                    Text("Palette").tag(JBBackdropKind.palette)
-                    Text("Photo").tag(JBBackdropKind.photo)
-                    Text("Animated").tag(JBBackdropKind.scene)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+                JBSegmented($look.backdrop, [(.palette, "Palette"), (.photo, "Photo"), (.scene, "Animated")])
 
                 if look.backdrop == .photo {
                     if let url = store.wallpaperURL, let img = NSImage(contentsOf: url) {
@@ -339,20 +358,14 @@ struct SettingsView: View {
                     }
                 }
                 if look.backdrop == .scene {
-                    Picker("Scene", selection: $look.sceneID) {
-                        Text("None").tag("")
-                        if !userBackdrops.isEmpty {
-                            Section("Yours") {
-                                ForEach(userBackdrops, id: \.self) { u in
-                                    Text(u.deletingPathExtension().lastPathComponent).tag(u.absoluteString)
-                                }
-                            }
-                        }
-                        Section("ASCII scenes") {
-                            ForEach(JBBackdropLibrary.bundledScenes, id: \.self) { n in
-                                Text(JBBackdropLibrary.displayName(n).capitalized).tag(n)
-                            }
-                        }
+                    LabeledContent("Scene") {
+                        JBSelect($look.sceneID, groups: [
+                            .init(title: "", items: [("", "None")]),
+                            .init(title: userBackdrops.isEmpty ? "" : "Yours",
+                                  items: userBackdrops.map { ($0.absoluteString, $0.deletingPathExtension().lastPathComponent) }),
+                            .init(title: "ASCII scenes",
+                                  items: JBBackdropLibrary.bundledScenes.map { ($0, JBBackdropLibrary.displayName($0).capitalized) }),
+                        ])
                     }
                     HStack {
                         Button("Add video…") { showVideoImporter = true }
@@ -426,15 +439,8 @@ struct ModelsSettingsTab: View {
             Section {
                 LabeledContent("Default model") {
                     HStack(spacing: 6) {
-                        Picker("", selection: Binding(
-                            get: { defaultModelID ?? "" },
-                            set: { setDefault($0) }
-                        )) {
-                            Text("None").tag("")
-                            ModelPickerItems(models: store.models)
-                        }
-                        .labelsHidden()
-                        .fixedSize()
+                        JBSelect(Binding(get: { defaultModelID ?? "" }, set: { setDefault($0) }),
+                                 groups: [.init(title: "", items: [("", "None")])] + JBSelect<String>.Group.models(store.models))
                         Button { Task { await store.loadModels() } } label: {
                             Image(systemName: "arrow.clockwise")
                         }
@@ -442,14 +448,12 @@ struct ModelsSettingsTab: View {
                         .help("Refresh models")
                     }
                 }
-                Text("Used for compaction, calendar quick-add and other background AI jobs.")
-                    .font(.jbCaption)
-                    .foregroundStyle(JB.ink2)
             } header: {
                 Text("Defaults")
             }
 
-            subagentsSection
+            ProactivitySection()
+
 
             Section {
                 switch endpoints {
@@ -488,16 +492,9 @@ struct ModelsSettingsTab: View {
     private var subagentsSection: some View {
         Section {
             LabeledContent("Subagent model") {
-                Picker("", selection: Binding(
-                    get: { subagentModelID ?? "" },
-                    set: { setSubagentModel($0) }
-                )) {
-                    Text("Same as default").tag("")
-                    ModelPickerItems(models: store.models)
-                }
-                .labelsHidden()
-                .fixedSize()
-                .disabled(subagentAuto)
+                JBSelect(Binding(get: { subagentModelID ?? "" }, set: { setSubagentModel($0) }),
+                         groups: [.init(title: "", items: [("", "Same as default")])] + JBSelect<String>.Group.models(store.models))
+                    .disabled(subagentAuto)
                 .opacity(subagentAuto ? 0.4 : 1)
             }
             Toggle("Let the main agent choose the model per task", isOn: Binding(
@@ -948,30 +945,340 @@ final class MacCalendarBridge {
 
 
 enum SettingsSection: String, CaseIterable, Identifiable {
-    case general, appearance, models, agents, mobile, integrations, messageBot, advanced
+    case connected, substrate, personalAgent, models, appearance, mobile, integrations, harnesses, general, advanced
     var id: String { rawValue }
+    /// Lean shows only these; integrations opens from Connected. Workspace-era tabs stay out.
+    #if PERSONAL
+    // Sign-in runs on the agents' Mac through the harness broker, one row per Claude account.
+    static let visible: [SettingsSection] = [.models, .harnesses, .connected, .substrate, .appearance, .mobile, .advanced]
+    #else
+    // Prod: harnesses run on this Mac, so their sign-in lives here too.
+    static let visible: [SettingsSection] = [.models, .harnesses, .connected, .substrate, .appearance, .mobile, .advanced]
+    #endif
     var title: String {
         switch self {
-        case .general: return "General"
+        case .connected: return "Connected"
+        case .substrate: return "Substrate"
+        case .personalAgent: return "Personal Agent"
+        case .models: return "Personal Agent"
         case .appearance: return "Appearance"
-        case .models: return "Models & Keys"
-        case .agents: return "Agents"
         case .mobile: return "Mobile"
-        case .integrations: return "Integrations"
-        case .messageBot: return "Message Bot"
-        case .advanced: return "Advanced"
+        case .integrations: return "Email & Calendar"
+        case .harnesses: return "Coding Agents"
+        case .general: return "General"
+        case .advanced: return "Server"
         }
     }
     var icon: String {
         switch self {
-        case .general: return "switch.2"
+        case .connected: return "dot.radiowaves.left.and.right"
+        case .substrate: return "square.stack.3d.up"
+        case .personalAgent: return "sparkles"
+        case .models: return "sparkles"
         case .appearance: return "circle.lefthalf.filled"
-        case .models: return "key"
-        case .agents: return "terminal"
         case .mobile: return "iphone"
-        case .integrations: return "link"
-        case .messageBot: return "paperplane"
-        case .advanced: return "wrench.adjustable"
+        case .integrations: return "envelope"
+        case .harnesses: return "terminal"
+        case .general: return "switch.2"
+        case .advanced: return "server.rack"
         }
+    }
+}
+
+// MARK: - Lean Connected Features Status Tab
+
+private struct ConnectedFeatureItem: Identifiable {
+    let id: String
+    let name: String
+    let connected: Bool
+    let detail: String
+}
+
+private struct ConnectedFeaturesTab: View {
+    var onOpenIntegrations: () -> Void
+    var onOpenMobile: () -> Void
+    @State private var items: [ConnectedFeatureItem] = []
+    @State private var counts: [String: Int] = [:]
+    @State private var loading = true
+
+    var body: some View {
+        Form {
+            Section {
+                if loading && items.isEmpty {
+                    HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Checking backend features…").foregroundStyle(JB.ink3) }
+                } else {
+                    ForEach(items) { item in
+                        HStack(spacing: 10) {
+                            Circle()
+                                .fill(item.connected ? JB.live : JB.ink3.opacity(0.35))
+                                .frame(width: 8, height: 8)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.name).font(.jb(13, .medium)).foregroundStyle(JB.ink)
+                                Text(item.detail).font(.jb(11.5)).foregroundStyle(JB.ink3)
+                            }
+                            Spacer()
+                            if item.id == "email" || item.id == "calendar" {
+                                Button(item.connected ? "Manage" : "Connect", action: onOpenIntegrations)
+                                    .buttonStyle(.jbGhost)
+                            } else if item.id == "push" || item.id == "reminders" || item.id == "health" {
+                                Button("Phone", action: onOpenMobile)
+                                    .buttonStyle(.jbGhost)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("Connected Backend Features")
+                    Spacer()
+                    Button { Task { await load() } } label: {
+                        Image(systemName: "arrow.clockwise").font(.jb(11))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(JB.ink3)
+                }
+            }
+
+            if !counts.isEmpty {
+                Section("Substrate Summary") {
+                    summaryRow("MCP Servers", value: "\(counts["mcps_enabled"] ?? 0) active / \(counts["mcps"] ?? 0) total")
+                    summaryRow("Plugins", value: "\(counts["plugins_enabled"] ?? 0) active / \(counts["plugins"] ?? 0) total")
+                    summaryRow("Skills", value: "\(counts["skills"] ?? 0) available")
+                    summaryRow("Shared Memory", value: "\(counts["memories"] ?? 0) active facts")
+                    summaryRow("Linked Machines", value: "\(counts["machines"] ?? 1)")
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .task { await load() }
+    }
+
+    private func summaryRow(_ title: String, value: String) -> some View {
+        HStack {
+            Text(title).font(.jb(13)).foregroundStyle(JB.ink)
+            Spacer()
+            Text(value).font(.jbMono(12)).foregroundStyle(JB.ink2)
+        }
+    }
+
+    private func load() async {
+        loading = true
+        defer { loading = false }
+        struct Conn: Decodable { let id: String; let name: String; let connected: Bool?; let detail: String? }
+        struct Status: Decodable { let connectors: [Conn]?; let counts: [String: Int]? }
+        guard let json: Status = try? await APIClient.shared.getJSON("api/substrate/status") else { return }
+        items = (json.connectors ?? []).map {
+            ConnectedFeatureItem(id: $0.id, name: $0.name, connected: $0.connected ?? false, detail: $0.detail ?? "")
+        }
+        counts = json.counts ?? [:]
+    }
+}
+
+// MARK: - Lean Substrate Manual Management Tab (MCPs, Plugins, Skills, Shared Memory)
+
+private struct SubstrateSettingsTab: View {
+    private enum Kind: String, CaseIterable {
+        case mcps = "MCPs"
+        case plugins = "Plugins"
+        case skills = "Skills"
+        case memory = "Memory"
+    }
+    #if DEBUG
+    @State private var tab: Kind = {
+        let a = ProcessInfo.processInfo.arguments
+        let v = a.firstIndex(of: "-JoeBroSubstrateTab").flatMap { a.indices.contains($0 + 1) ? a[$0 + 1] : nil }
+        return Kind.allCases.first { $0.rawValue.lowercased() == v } ?? .mcps
+    }()
+    #else
+    @State private var tab: Kind = .mcps
+    #endif
+    @State private var mcps: [(id: String, name: String, enabled: Bool, cmd: String)] = []
+    @State private var plugins: [(id: String, name: String, enabled: Bool, version: String)] = []
+    @State private var skills: [(id: String, name: String, enabled: Bool, desc: String)] = []
+    @State private var memories: [(id: String, project: String, text: String)] = []
+    @State private var loading = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                JBSegmented($tab, Kind.allCases.map { ($0, $0.rawValue) })
+                    .frame(maxWidth: 340)
+                Spacer()
+                Button { Task { await load() } } label: {
+                    Image(systemName: "arrow.clockwise").font(.jb(12))
+                }
+                .buttonStyle(JBIconButtonStyle(size: 26))
+            }
+            .padding(.horizontal, 18).padding(.top, 14).padding(.bottom, 8)
+
+            Form {
+                switch tab {
+                case .mcps:
+                    Section("Configured MCP Servers (\(mcps.count))") {
+                        if mcps.isEmpty {
+                            Text(loading ? "Loading…" : "No MCP servers configured.").foregroundStyle(JB.ink3)
+                        }
+                        ForEach(mcps, id: \.id) { m in
+                            HStack(spacing: 10) {
+                                Circle().fill(m.enabled ? JB.live : JB.ink3.opacity(0.35)).frame(width: 7, height: 7)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(m.name).font(.jb(13, .medium))
+                                    if !m.cmd.isEmpty {
+                                        Text(m.cmd).font(.jbMono(10.5)).foregroundStyle(JB.ink3).lineLimit(1)
+                                    }
+                                }
+                                Spacer()
+                                Toggle("", isOn: Binding(
+                                    get: { m.enabled },
+                                    set: { v in Task { _ = try? await APIClient.shared.sendJSON("api/mcp/\(m.id)/toggle", body: ["enabled": v]); await load() } }
+                                ))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                            }
+                        }
+                    }
+                case .plugins:
+                    Section("Installed Plugins (\(plugins.count))") {
+                        if plugins.isEmpty {
+                            Text(loading ? "Loading…" : "No plugins installed.").foregroundStyle(JB.ink3)
+                        }
+                        ForEach(plugins, id: \.id) { p in
+                            HStack(spacing: 10) {
+                                Circle().fill(p.enabled ? JB.live : JB.ink3.opacity(0.35)).frame(width: 7, height: 7)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(p.name).font(.jb(13, .medium))
+                                    if !p.version.isEmpty {
+                                        Text("v\(p.version)").font(.jbMono(10.5)).foregroundStyle(JB.ink3)
+                                    }
+                                }
+                                Spacer()
+                                Toggle("", isOn: Binding(
+                                    get: { p.enabled },
+                                    set: { v in Task { _ = try? await APIClient.shared.sendJSON("api/plugins/\(p.id)/toggle", body: ["enabled": v]); await load() } }
+                                ))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                            }
+                        }
+                    }
+                case .skills:
+                    Section("Skills (\(skills.count))") {
+                        if skills.isEmpty {
+                            Text(loading ? "Loading…" : "No skills configured.").foregroundStyle(JB.ink3)
+                        }
+                        ForEach(skills, id: \.id) { s in
+                            HStack(spacing: 10) {
+                                Circle().fill(s.enabled ? JB.live : JB.ink3.opacity(0.35)).frame(width: 7, height: 7)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(s.name).font(.jb(13, .medium))
+                                    if !s.desc.isEmpty {
+                                        Text(s.desc).font(.jb(11.5)).foregroundStyle(JB.ink3).lineLimit(2)
+                                    }
+                                }
+                                Spacer()
+                            }
+                        }
+                    }
+                case .memory:
+                    Section("Active Shared Memory (\(memories.count))") {
+                        if memories.isEmpty {
+                            Text(loading ? "Loading…" : "No shared memories yet.").foregroundStyle(JB.ink3)
+                        }
+                        ForEach(memories, id: \.id) { mem in
+                            HStack(alignment: .top, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(mem.text).font(.jb(12.5)).foregroundStyle(JB.ink).lineLimit(3)
+                                    Text(mem.project).font(.jbMono(10.5)).foregroundStyle(JB.ink3)
+                                }
+                                Spacer()
+                                Button {
+                                    Task {
+                                        _ = try? await APIClient.shared.sendJSON("api/shared-memory/\(mem.id)", method: "DELETE")
+                                        await load()
+                                    }
+                                } label: {
+                                    Image(systemName: "trash").font(.jb(11)).foregroundStyle(JB.ink3)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Archive memory")
+                            }
+                        }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+        }
+        .task { await load() }
+    }
+
+    private func load() async {
+        loading = true
+        defer { loading = false }
+        async let mReq: JSONValue? = try? APIClient.shared.getJSON("api/mcp")
+        async let pReq: JSONValue? = try? APIClient.shared.getJSON("api/plugins")
+        async let sReq: JSONValue? = try? APIClient.shared.getJSON("api/skills")
+        async let memReq: JSONValue? = try? APIClient.shared.getJSON("api/shared-memory", query: ["limit": "60"])
+        let (m, p, s, mem) = await (mReq, pReq, sReq, memReq)
+
+        mcps = (m?["servers"]?.arrayValue ?? m?.arrayValue ?? []).compactMap { o in
+            guard let id = o["id"]?.stringValue else { return nil }
+            return (id, o["name"]?.stringValue ?? id, o["enabled"]?.boolValue ?? ((o["enabled"]?.intValue ?? 0) != 0),
+                    o["command"]?.stringValue ?? o["url"]?.stringValue ?? "")
+        }
+        plugins = (p?["plugins"]?.arrayValue ?? p?.arrayValue ?? []).compactMap { o in
+            guard let id = o["id"]?.stringValue else { return nil }
+            return (id, o["name"]?.stringValue ?? id, o["enabled"]?.boolValue ?? false, o["version"]?.stringValue ?? "")
+        }
+        skills = (s?["skills"]?.arrayValue ?? s?.arrayValue ?? []).compactMap { o in
+            guard let id = o["id"]?.stringValue ?? o["name"]?.stringValue else { return nil }
+            return (id, o["name"]?.stringValue ?? id, o["enabled"]?.boolValue ?? true, o["description"]?.stringValue ?? "")
+        }
+        memories = (mem?["facts"]?.arrayValue ?? []).compactMap { o in
+            guard let id = o["id"]?.stringValue, let txt = o["text"]?.stringValue else { return nil }
+            return (id, o["project"]?.stringValue ?? "global", txt)
+        }
+    }
+}
+
+
+/// Personal Agent proactivity: how much it does on its own, and the opt-in briefing.
+private struct ProactivitySection: View {
+    @State private var mode = "off"
+    @State private var briefing = false
+    @State private var loaded = false
+
+    var body: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 6) {
+                JBSegmented(Binding(get: { mode }, set: { setMode($0) }),
+                            [("off", "Off"), ("read_only", "Suggest"), ("full", "Act")])
+                Text(mode == "off" ? "Only acts when you ask."
+                     : mode == "read_only" ? "Reads email, calendar and notes in the background and suggests things."
+                     : "Also adds confirmed events and shopping on its own (undoable).")
+                    .font(.jb(11.5)).foregroundStyle(JB.ink3)
+            }
+            Toggle("Daily briefing", isOn: Binding(get: { briefing }, set: { setBriefing($0) }))
+        } header: {
+            Text("Proactivity")
+        }
+        .disabled(!loaded)
+        .task { await load() }
+    }
+
+    private func load() async {
+        if let p: JSONValue = try? await APIClient.shared.getJSON("api/proactive"), let m = p["mode"]?.stringValue { mode = m }
+        if let p = try? await APIClient.shared.getPrefs() { briefing = p["briefing_enabled"]?.boolValue ?? false }
+        loaded = true
+    }
+
+    private func setMode(_ m: String) {
+        mode = m
+        Task { _ = try? await APIClient.shared.sendJSON("api/proactive", body: ["mode": m]) }
+    }
+
+    private func setBriefing(_ on: Bool) {
+        briefing = on
+        Task { await APIClient.shared.setPref("briefing_enabled", value: on) }
     }
 }

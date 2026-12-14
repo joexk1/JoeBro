@@ -656,7 +656,7 @@ def _dispatch_inner(store, method, rest, q, b, hide_user=False):
             return {"ok": True, "project": project_info(store, k), "files": mirror_files(store, k)}
         if head == "sessions":
             k = key(q) if (q.get("project") or q.get("path") or q.get("remote")) else None
-            return {"ok": True, "sessions": recent_sessions(store, k, q.get("limit") or 10)}
+            return {"ok": True, "sessions": resumable(store, recent_sessions(store, k, 50), int(q.get("limit") or 10))}
         if head == "review":
             k = key(q) if (q.get("project") or q.get("path")) else None
             return {"ok": True, "facts": [f for f in browse(store, k) if not f["pinned"] and f["strength"] < 0.2 and not (hide_user and f["scope"] == "user")]}
@@ -768,13 +768,36 @@ def record_session(store, agent_row, summary="", branch=""):
         branch = _git(cwd, "symbolic-ref", "--short", "-q", "HEAD")
     store.exec("""INSERT INTO shared_sessions(id,project,repo,agent,model,host,branch,summary,resume_id,at) VALUES(?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET model=excluded.model, at=excluded.at,
+        resume_id=CASE WHEN excluded.resume_id<>'' THEN excluded.resume_id ELSE resume_id END,
         branch=CASE WHEN excluded.branch<>'' THEN excluded.branch ELSE branch END,
         summary=CASE WHEN excluded.summary<>'' THEN excluded.summary ELSE summary END""",
                (agent_row["id"], key, cwd, agent_row.get("source") or "", agent_row.get("model") or "", agent_row.get("host") or "",
-                str(branch or "")[:120], summary, agent_row.get("session_id") or "", time.time()))
+                str(branch or "")[:120], summary,
+                agent_row.get("provider_session_id") or agent_row.get("session_id") or "", time.time()))
     store.exec("DELETE FROM shared_sessions WHERE project=? AND id NOT IN (SELECT id FROM shared_sessions WHERE project=? ORDER BY at DESC LIMIT ?)",
                (key, key, SESSIONS_KEEP))
     return key
+
+
+def resumable(store, sessions, limit):
+    """What the resume list shows: not running now (that's in the sidebar), one entry per harness session."""
+    live = set()
+    try:
+        for r in store.rows("""SELECT id, host, source, session_id, provider_session_id FROM coding_agents
+                               WHERE kind='coding' AND status<>'ended' AND (archived=0 OR status IN ('running','waiting'))"""):
+            live.update((r["host"], r["source"], x)
+                        for x in (r["id"], r["session_id"], r.get("provider_session_id")) if x)
+    except Exception:
+        pass
+    out, seen = [], set()
+    for x in sessions:
+        sid = x["resume_id"] or x["id"].rsplit(":", 1)[-1]
+        key = (x["host"], x["agent"], sid)
+        if (x["host"], x["agent"], x["id"]) in live or key in live or key in seen:
+            continue
+        seen.add(key)
+        out.append(x)
+    return out[:limit]
 
 
 def recent_sessions(store, key=None, limit=10):
@@ -782,7 +805,17 @@ def recent_sessions(store, key=None, limit=10):
     _tables(store)
     rows = store.rows("SELECT * FROM shared_sessions %s ORDER BY at DESC LIMIT ?" % ("WHERE project=?" if key else ""),
                       ((key,) if key else ()) + (max(1, min(int(limit or 10), 50)),))
+    profiles = {}
+    if rows:
+        try:
+            placeholders = ",".join("?" for _ in rows)
+            profiles = {r["id"]: r["claude_profile"] for r in store.rows(
+                "SELECT id,claude_profile FROM coding_agents WHERE id IN (" + placeholders + ")",
+                tuple(r["id"] for r in rows))}
+        except Exception:
+            pass
     names = {p["key"]: p["name"] for p in store.rows("SELECT key, name FROM shared_projects")}
     return [{"id": r["id"], "project": r["project"], "project_name": names.get(r["project"]) or r["project"], "repo": r["repo"],
              "agent": r["agent"], "model": r["model"], "host": r["host"], "branch": r["branch"], "summary": r["summary"],
-             "resume_id": r["resume_id"], "at": _iso(r["at"])} for r in rows]
+             "resume_id": r["resume_id"], "at": _iso(r["at"]),
+             "claude_profile": profiles.get(r["id"], "")} for r in rows]

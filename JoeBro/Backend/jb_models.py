@@ -3,6 +3,9 @@ from jb_core import *  # noqa: F401,F403
 import jb_ext
 
 
+_PHONE_MODELS = {}      # endpoint id -> the models it last listed
+
+
 class ModelsMixin:
 
     def pref(self, key):
@@ -121,7 +124,11 @@ class ModelsMixin:
             # Exclude models the user deselected (hidden) — the picker only
             # shows what's selected; the settings list uses the per-endpoint
             # /models route which still returns everything with is_hidden.
-            models = [mid for mid in fetched.get(epid, []) if mid not in hidden]
+            found = fetched.get(epid, [])
+            phone = name.strip().lower() == "localinf"      # the iPhone node: asleep half the time, so remember its list
+            if phone and found:
+                _PHONE_MODELS[epid] = found
+            models = [mid for mid in (found or (_PHONE_MODELS.get(epid, []) if phone else [])) if mid not in hidden]
             if not models:
                 continue
             items.append({
@@ -131,7 +138,7 @@ class ModelsMixin:
                 "category": "local",
                 "offline": False,
                 "models": models,
-                "models_display": models,
+                "models_display": ["localinf/" + m for m in models] if phone else models,
             })
         with _MODELS_CACHE_LOCK:
             _MODELS_CACHE = {"ts": time.time(), "items": items, "sig": sig}

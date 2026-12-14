@@ -99,23 +99,6 @@ struct ModelPickerMenu: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 4)
         }
-        .menuStyle(.borderlessButton)
         .fixedSize()
-    }
-}
-/// Endpoint-grouped items for a native Picker — the standard pop-up look used
-/// by every settings-style model picker (Message Bot, Advisor, default model,
-/// research). The composer keeps its richer ModelPickerMenu.
-struct ModelPickerItems: View {
-    let models: [ModelChoice]
-
-    var body: some View {
-        ForEach(ModelMenuItems.grouped(models), id: \.endpoint) { group in
-            Section(group.endpoint) {
-                ForEach(group.models) { m in
-                    Text(m.displayWithTag).tag(m.id)
-                }
-            }
-        }
     }
 }

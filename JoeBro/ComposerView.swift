@@ -4,45 +4,20 @@ import UniformTypeIdentifiers
 
 struct ComposerView: View {
     @Environment(AppStore.self) private var store
-    @State private var text = ""
+    var onOpenLive: (() -> Void)? = nil
+    @SceneStorage("composer.draft") private var text = ""  // ponytail: survives tab switches, one draft per window
     @State private var showFileImporter = false
     @State private var mic = MicRecorder()
     @State private var inputHeight: CGFloat = 22
     @State private var focused = false
-    @State private var slashIndex = 0
-    @State private var slashDismissed = false
-    private let slash = ChatSlashSource.shared
 
     private var hasContent: Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.pendingAttachments.isEmpty
     }
 
-    /// Suggestions while the text is a single "/token" at the start.
-    /// "/query" typed mid-message (after a space, at the end): suggests skills to drop in.
-    private var midSlash: (prefix: String, query: String)? {
-        guard !text.hasPrefix("/"), let r = text.range(of: "/", options: .backwards),
-              text[..<r.lowerBound].last?.isWhitespace == true else { return nil }
-        let q = text[r.upperBound...]
-        guard !q.contains(where: \.isWhitespace) else { return nil }
-        return (String(text[..<r.lowerBound]), String(q))
-    }
-
-    private var slashItems: [ChatSlashItem] {
-        if !slashDismissed, let m = midSlash { return slash.matches(m.query).filter { $0.kind == .skill } }
-        return startSlashItems
-    }
-
-    private var startSlashItems: [ChatSlashItem] {
-        guard !slashDismissed, text.hasPrefix("/"), !text.contains(where: \.isNewline),
-              text.filter({ $0 == " " }).count <= 1 else { return [] }
-        if text.contains(" "), ChatSlashSource.options(for: String(text.dropFirst().prefix(while: { $0 != " " })).lowercased()).isEmpty { return [] }
-        return slash.matches(String(text.dropFirst()))
-    }
-
     var body: some View {
         @Bindable var store = store
-        let items = slashItems
-        VStack(spacing: 8) {
+        VStack(spacing: 4) {
             if !store.pendingAttachments.isEmpty {
                 attachmentChips
             }
@@ -57,46 +32,24 @@ struct ComposerView: View {
                         .allowsHitTesting(false)
                 }
                 ChatInputTextView(text: $text, height: $inputHeight, focused: $focused,
-                                  onKey: handleKey, onSend: send)
+                                  onKey: handleKey,
+                                  onFiles: { urls in for u in urls { store.attach(u) } },
+                                  onSend: send)
                     .frame(height: inputHeight)
             }
             .padding(.vertical, 4)
 
             HStack(spacing: 6) {
-                LitToggle(icon: "magnifyingglass", isOn: $store.useWeb, help: "Web search (agent mode)")
-                    .disabled(!store.agentMode)
-                    .opacity(store.agentMode ? 1 : 0.35)
-                LitToggle(glyph: .coding, isOn: $store.allowBash, help: "Allow terminal commands (agent mode)")
-                    .disabled(!store.agentMode)
-                    .opacity(store.agentMode ? 1 : 0.35)
-
-                JBMenu {
-                    permissionRow("sandbox", "Bound folder", "folder", JB.ink2)
-                    permissionRow("readonly", "Read-only", "eye", JB.warn)
-                    permissionRow("full", "Full access", "exclamationmark.triangle", JB.danger)
-                    if store.permissionMode == "full" {
-                        Divider().padding(.vertical, 3)
-                        Toggle(isOn: $store.askBeforeCommands) { Text("Ask before running commands") }
-                    }
-                } label: {
-                    Image(systemName: "lock")
-                        .font(.jb(13))
-                        .foregroundStyle(
-                            store.permissionMode == "sandbox" ? JB.ink2 :
-                            store.permissionMode == "readonly" ? JB.warn : JB.danger)
-                        .frame(width: 26, height: 26)
-                        .background(RoundedRectangle(cornerRadius: JB.rControl, style: .continuous).fill(Color.clear))
-                }
-                .help("Agent file access mode")
-
                 Spacer()
 
-                SlideSwitch(left: "Think", right: "Fast", isLeft: $store.thinkingOn)
-                    .help("Extended thinking vs fast replies")
-
-                SlideSwitch(left: "Agent", right: "Chat", isLeft: $store.agentMode)
-
-                ModelPickerMenu()
+                if store.selectedSessionID == personalSessionID, let onOpenLive {
+                    Button(action: onOpenLive) {
+                        Image(systemName: "bolt.fill")
+                            .foregroundStyle(JB.accent)
+                    }
+                    .buttonStyle(JBIconButtonStyle(size: 26))
+                    .help("Live voice chat")
+                }
 
                 Button {
                     mic.toggle { transcript in
@@ -126,25 +79,13 @@ struct ComposerView: View {
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 11)
+        .padding(.top, 10).padding(.bottom, 7)
         .background {
             RoundedRectangle(cornerRadius: JB.rPanel, style: .continuous).fill(JB.readFill)
                 .overlay(RoundedRectangle(cornerRadius: JB.rPanel, style: .continuous)
                     .strokeBorder(focused ? JB.accent.opacity(0.7) : JB.line, lineWidth: 1))
         }
         .animation(JB.fade, value: focused)
-        .overlay(alignment: .topLeading) {
-            if !items.isEmpty {
-                // Zero-height anchor on the composer's top edge: the list grows upward from it.
-                ChatSlashPopover(items: items, selected: min(slashIndex, items.count - 1),
-                                 onHover: { slashIndex = $0 }, onPick: accept)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(height: 0, alignment: .bottom)
-                    .offset(y: -8)
-                    .transition(.opacity.combined(with: .offset(y: 2)))
-            }
-        }
-        .animation(JB.snap, value: items.isEmpty)
         .zIndex(1)
         .fileImporter(isPresented: $showFileImporter,
                       allowedContentTypes: [.item],
@@ -166,32 +107,14 @@ struct ComposerView: View {
             }
             store.persistChatMode()
         }
-        .onChange(of: text) {
-            slashIndex = 0
-            if !text.contains("/") { slashDismissed = false }
-            if text.hasPrefix("/") || midSlash != nil { slash.refresh() }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .jbPickBackdropPhoto)) { _ in
-            DispatchQueue.main.async { pickBackdropPhoto() }
-        }
         .onReceive(NotificationCenter.default.publisher(for: .chatFillComposer)) { n in
             if let s = n.object as? String { text = s }
         }
     }
 
-    // MARK: Keys and slash
+    // MARK: Keys
 
     private func handleKey(_ key: ChatKey) -> Bool {
-        let items = slashItems
-        if !items.isEmpty {
-            let i = min(slashIndex, items.count - 1)
-            switch key {
-            case .up: slashIndex = (i - 1 + items.count) % items.count; return true
-            case .down: slashIndex = (i + 1) % items.count; return true
-            case .enter, .tab: accept(items[i]); return true
-            case .escape: slashDismissed = true; return true
-            }
-        }
         switch key {
         case .escape:
             guard store.isStreaming else { return false }
@@ -205,25 +128,6 @@ struct ComposerView: View {
         default:
             return false
         }
-    }
-
-    private func pickBackdropPhoto() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.image]
-        panel.canChooseDirectories = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        store.setWallpaper(from: url)
-        JBAppearance.shared.backdrop = .photo
-    }
-
-    private func accept(_ item: ChatSlashItem) {
-        if let m = midSlash, item.kind == .skill {
-            text = m.prefix + "using the \(item.name) skill "
-        } else {
-            text = store.runChatSlash(item)
-        }
-        slashIndex = 0
-        slashDismissed = false
     }
 
     private func permissionRow(_ mode: String, _ title: String, _ icon: String, _ color: Color) -> some View {

@@ -19,6 +19,8 @@ reserved BEFORE the push, so a crash can lose a notification but never repeat on
 """
 import jb_ext
 import jb_importance
+import jb_small
+import time
 import hashlib
 import re
 import threading
@@ -139,12 +141,34 @@ class HeartbeatMixin:
         """ONE slim model call: two messages, no tools, ~300 tokens out. Counted
         against the daily cap. Returns text, or None when no model is available."""
         ep, model = self.bg_model()
+        self._localinf_failed = False
         if not ep or not model or not self.bg_budget_ok():
             return None
         u = self.bg_usage()
         u["n"] += 1
         self.set_pref("bg_usage", u)
-        return self._complete(ep, model, system, user, max_tokens=max(50, min(int(max_tokens), 1000)))
+        result = self._complete(ep, model, system, user, max_tokens=max(50, min(int(max_tokens), 1000)))
+        if not (result or "").strip() and ep == "localinf" and jb_small.window(self, {"endpoint_id": ep}):
+            self._localinf_failed = True
+        return result
+
+    def _localinf_retry(self, prefix):
+        """Keep failed input eligible without bypassing the pause, quiet hours or budget."""
+        key = prefix + "_localinf_failures"
+        count = min(int(self.pref(key) or 0) + 1, 5)
+        self.set_pref(key, count)
+        self.set_pref(prefix + "_localinf_due", time.time() + 120 * 2 ** (count - 1))
+        return {"ok": False, "ran": True, "status": "localinf unavailable", "llm_calls": 1}
+
+    def _localinf_pending(self, prefix):
+        if not str(self.pref("background_model") or "").startswith("localinf:"):
+            return False
+        return float(self.pref(prefix + "_localinf_due") or 0)
+
+    def _localinf_clear(self, prefix):
+        if self._localinf_pending(prefix):
+            self.set_pref(prefix + "_localinf_due", 0)
+            self.set_pref(prefix + "_localinf_failures", 0)
 
     # ---- gating --------------------------------------------------------------
 
@@ -167,6 +191,9 @@ class HeartbeatMixin:
             return None
         if self._in_quiet_hours(self.pref(prefix + "_quiet_hours") or "23:00-08:00", self.bg_now()):
             return "quiet hours"
+        pending = self._localinf_pending(prefix)
+        if pending:
+            return "not due" if time.time() < pending else None
         last = self.pref(prefix + "_last_run")
         if last:
             try:
@@ -365,11 +392,13 @@ class HeartbeatMixin:
             changed, new_seen = self.bg_deltas(data, seen if isinstance(seen, dict) else {})
             self.set_pref("heartbeat_revs", new_seen)
             if first or not changed:        # baseline run, or nothing new: zero model calls
+                self._localinf_clear("heartbeat")
                 self.bg_note_run(False)
                 status = "baseline" if first else "unchanged"
                 self.set_pref("heartbeat_status", status)
                 return {"ok": True, "ran": True, "status": status, "changed_items": 0, "llm_calls": 0}
             if not self._heartbeat_publish_ok(now):
+                self._localinf_clear("heartbeat")
                 self.bg_note_run(False)
                 self.set_pref("heartbeat_status", "held")
                 return {"ok": True, "ran": True, "status": "held", "changed_items": len(changed), "llm_calls": 0}
@@ -379,6 +408,11 @@ class HeartbeatMixin:
                     + "\nAll upcoming events:\n"
                     + "\n".join(f"- {c['title']} | {c['text']}" for c in data["calendar"][:12]))
             text = (self.bg_complete(HEARTBEAT_SYSTEM, user) or "").strip()
+            if getattr(self, "_localinf_failed", False):
+                self.set_pref("heartbeat_revs", seen)
+                self.set_pref("heartbeat_status", "localinf unavailable")
+                return self._localinf_retry("heartbeat")
+            self._localinf_clear("heartbeat")
             calls = self.bg_usage()["n"] - before
             if is_nothing(text):
                 self.bg_note_run(False)
@@ -421,12 +455,15 @@ class HeartbeatMixin:
         self.set_pref("pulse_last_run", now_iso())
         data = self.bg_important(self.bg_collect(self.bg_now(), fresh=force))
         if not data:                               # nothing worth a ping: no model call
+            self._localinf_clear("pulse")
             self.bg_note_run(False, prefix="pulse")
             return {"ok": True, "ran": True, "spoke": False, "llm_calls": 0, "reason": "nothing important"}
         h = digest(data)
         if h == self.pref("pulse_last_hash"):      # even a manual run: unchanged data costs nothing
+            self._localinf_clear("pulse")
             self.bg_note_run(False, prefix="pulse")
             return {"ok": True, "ran": True, "spoke": False, "llm_calls": 0, "reason": "nothing new"}
+        previous = self.pref("pulse_last_hash")
         self.set_pref("pulse_last_hash", h)
         seen = self._pulse_recent_reports()
         user = ("Checklist:\n" + cfg["checklist"]
@@ -435,6 +472,10 @@ class HeartbeatMixin:
                 + "\n".join(f"- [{s}] {i['title']} | {i['text']}" for s, items in data.items() for i in items[:15]))
         before = self.bg_usage()["n"]
         text = (self.bg_complete(PULSE_SYSTEM, user) or "").strip()
+        if getattr(self, "_localinf_failed", False):
+            self.set_pref("pulse_last_hash", previous)
+            return self._localinf_retry("pulse")
+        self._localinf_clear("pulse")
         calls = self.bg_usage()["n"] - before
         if is_nothing(text) or _on(self.pref("personal_automation_paused")):
             self.bg_note_run(False, prefix="pulse")

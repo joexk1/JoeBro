@@ -2,6 +2,8 @@
 from jb_core import *  # noqa: F401,F403
 import traceback
 
+import jb_small
+
 _ACTIVE_TURNS = set()              # session ids with a turn live in THIS process
 _ACTIVE_TURNS_LOCK = threading.Lock()
 
@@ -193,7 +195,8 @@ class ChatMixin:
         # These weren't seen during the loop, so stream their rows now. In CHAT
         # mode there are no tools, so we only strip stray tool markup — we never
         # execute it (running it would let chat mode silently edit files).
-        run_text_tools = (f.get("mode") or "").lower() == "agent"
+        run_text_tools = ((f.get("mode") or "").lower() == "agent"
+                          and not (sid == PHONE_SESSION_ID and jb_small.window(self, f)))
         # The per-turn tool cap spans BOTH paths: when the model can't call tools
         # natively (or we cut it off), it emits tool markup as text and this pass
         # runs it. Subtract what the loop already used so the total honours the cap.
@@ -360,11 +363,11 @@ class ChatMixin:
         return system
 
     def _orchestrator_system(self, f, now=True):
-        """System prompt for the Telegram Message Bot. It MANAGES chats and agents
+        """System prompt for the orchestrator (the Personal Agent). It MANAGES chats and agents
         and delegates all hands-on coding/file work — never doing it itself."""
         system = (
-            "You are JoeBro's Message Bot — the user's orchestrator over ALL their chats and agents, "
-            "reachable from Telegram. You manage and coordinate work; you do not do hands-on coding or "
+            "You are JoeBro's Personal Agent — the user's orchestrator over ALL their chats and agents, "
+            "reachable from their phone and Mac. You manage and coordinate work; you do not do hands-on coding or "
             "file editing yourself.\n\n"
             "WHAT YOU DO DIRECTLY (via the manage_chats tool):\n"
             "- list: see every chat. search: find chats/messages by text. read: read a chat's history.\n"
@@ -385,8 +388,8 @@ class ChatMixin:
             "asynchronously: NEVER announce or summarize a background result unless the user EXPLICITLY asks for "
             "it ('is the research done?', 'what did it find?'). A task finishing is not a reason to change the "
             "subject — finish the current thread first.\n\n"
-            "If the user is confused, explain plainly what JoeBro and you (the bot) can do, and offer a concrete "
-            "next step. Keep replies concise and chat-friendly for Telegram.\n"
+            "If the user is confused, explain plainly what JoeBro and you can do, and offer a concrete "
+            "next step. Keep replies concise and chat-friendly.\n"
             + ((f"Today is {datetime.now().astimezone().strftime('%A, %Y-%m-%d')} and the local time is {datetime.now().astimezone().strftime('%H:%M')} "
                 f"({datetime.now().astimezone().strftime('%z') or 'local'}). Resolve relative dates against this.\n") if now else "")
             +
@@ -595,6 +598,8 @@ class ChatMixin:
                         choice = (chunk.get("choices") or [{}])[0]
                     except Exception:
                         continue
+                    if f.get("_localinf_stream") and chunk.get("error"):
+                        return "localinf stream error"
                     if chunk.get("usage"):
                         usage = chunk["usage"]
                     if choice.get("finish_reason"):
@@ -627,6 +632,8 @@ class ChatMixin:
                 return self._endpoint_error(exc)
         finally:
             unregister_model_socket(stream_token)
+        if f.get("_localinf_stream") and finish not in {"stop", "length", "tool_calls"}:
+            return "localinf interrupted the reply before completion."
         full_content = "".join(content)
         full_reasoning = "".join(reasoning)
         if not full_reasoning and "<think>" in full_content:
@@ -696,7 +703,21 @@ class ChatMixin:
         on_phone = sid == PHONE_SESSION_ID
         is_personal = on_phone                 # the phone agent's turns carry result cards
         tools = None
-        if on_phone and agent:
+        local_task = (agent and f.get("_scheduled_task") and f.get("phone_tools") == "true"
+                      and jb_small.window(self, f))
+        briefing = bool(local_task and jb_small.scheduled_briefing(f))
+        small = local_task if briefing else (jb_small.window(self, f) if on_phone and agent else 0)
+        if small:
+            f = jb_small.lfm_turn(f)
+            self._turn_form = f
+            tools = jb_small.tools(self, f)
+            if briefing:
+                tools = [t for t in tools if t["function"]["name"] in jb_small.BRIEF_READS]
+                if len(tools) != len(jb_small.BRIEF_READS):
+                    raise RuntimeError("Missing local briefing tool")
+            self._turn_tools = tools
+            system = jb_small.system(self, f)
+        elif on_phone and agent:
             # Tools are resolved BEFORE the prompt: the composed phone prompt only
             # carries advice for the tools actually on offer this turn.
             tools = self.tools_for(f, has_folder=root is not None)
@@ -718,27 +739,47 @@ class ChatMixin:
         # to talk about "bound-folder files" without ever giving the path or a
         # single filename, so every turn opened with a list_files round just to
         # find out whether a folder was bound at all.
-        if agent and not on_phone:
+        if agent and not on_phone and not briefing:
             system += ("\n\n" + self._workdir_context(root) if root else
                        "\n\nNo folder is bound to this chat, so the file tools are unavailable — "
                        "tell the user to bind one (the folder button in the sidebar) rather than guessing paths.")
-        if on_phone and agent:
+        small_mem = ""
+        if on_phone and agent and not small:
             # The phone agent's own memory: about-me always, other files only when
             # a line overlaps the message. Saved DATA, never instructions.
             system += "\n\n" + self.muse_system_block()
             muse_ctx = self.muse_context_block(f.get("message", ""))
             if muse_ctx:
                 system += "\n\n" + muse_ctx
-        skills_ctx, skills_used = self._use_relevant_skills(f.get("message", ""), f)   # gate + inject + bump
+        skills_ctx, skills_used = ("", []) if small else self._use_relevant_skills(f.get("message", ""), f)   # gate + inject + bump
         if skills_ctx:
             system += "\n\n" + skills_ctx
         if skills_used:
             emit({"type": "skills_used", "data": skills_used})
-        mem_ctx, mem_used = self.recall_memories(f.get("message", ""))   # pinned + top relevant, or nothing
-        if mem_ctx:
-            system += "\n\n" + mem_ctx
-        if mem_used:
-            emit({"type": "memories_used", "data": mem_used})
+        if small and not f.get("_scheduled_task"):
+            mem_parts = []
+            if on_phone and agent:
+                try:
+                    muse_ctx = self.muse_context_block(f.get("message", ""))
+                    if muse_ctx:
+                        mem_parts.append(muse_ctx)
+                except Exception:
+                    pass
+            try:
+                mem_ctx, mem_used = self.recall_memories(f.get("message", ""))
+                if mem_ctx:
+                    mem_parts.append(mem_ctx)
+                if mem_used:
+                    emit({"type": "memories_used", "data": mem_used})
+            except Exception:
+                pass
+            small_mem = "\n\n".join(mem_parts)
+        else:
+            mem_ctx, mem_used = ("", []) if small else self.recall_memories(f.get("message", ""))   # pinned + top relevant, or nothing
+            if mem_ctx:
+                system += "\n\n" + mem_ctx
+            if mem_used:
+                emit({"type": "memories_used", "data": mem_used})
         # Background (guardrail) plugins shape every turn — inject them and report
         # which were applied, shown in the message footer like memories used.
         bg_plugins = self._active_background_plugins()
@@ -746,7 +787,8 @@ class ChatMixin:
             guard = "\n".join(("- " + (p.get("name") or "") + ": " + (p.get("description") or "")).strip(" :") for p in bg_plugins)
             system += "\n\nActive guardrail plugins — follow these:\n" + guard
             emit({"type": "plugins_used", "data": [p.get("name") for p in bg_plugins]})
-        messages = [{"role": "system", "content": system}] + self._history_messages(f)
+        messages = (jb_small.messages(self, f, system, mem_note=small_mem) if small else
+                    [{"role": "system", "content": system}] + self._history_messages(f))
         # The clock (and weather, if the user opted in) rides in one note just
         # before the user's message, not in the system prompt: a changing prefix
         # would invalidate the provider's prompt cache for everything after it.
@@ -759,7 +801,8 @@ class ChatMixin:
                     tail.append(nl)
             except Exception:
                 pass
-        messages.insert(max(len(messages) - 1, 1), {"role": "system", "content": "\n\n".join(tail)})
+        if not small:             # jb_small puts the date beside the message itself
+            messages.insert(max(len(messages) - 1, 1), {"role": "system", "content": "\n\n".join(tail)})
         # Word documents attached to THIS turn: their text rides in one system note
         # just before the user's message (read_attachment continues a long one).
         doc_attachments = self._attachment_document_context(f)
@@ -822,12 +865,18 @@ class ChatMixin:
                     final_text = "Stopped."
                     emit({"delta": final_text})
                 break
+            if small and not briefing and events and not f.get("attachments"):
+                listing = jb_small.direct_mail_list(f.get("message"), events)
+                if listing:
+                    final_text = listing
+                    emit({"delta": listing})
+                    break
             hit_limit = max_tool_calls and tool_calls_made >= max_tool_calls
             use_tools = None if (stuck or hit_limit or finishing) else tools
             plan_marker = "CURRENT WORKING PLAN (latest saved state):\n"
             messages[:] = [m for m in messages if not (m.get("role") == "system" and
                 isinstance(m.get("content"), str) and m["content"].startswith(plan_marker))]
-            plan = self.plan_block(sid)
+            plan = "" if small else self.plan_block(sid)
             if plan:
                 messages.append({"role": "system", "content": plan_marker + plan +
                     "\nBefore further work, update any step whose result has arrived; mark the next step doing. "
@@ -838,7 +887,31 @@ class ChatMixin:
                 round_f["max_tokens"] = 32768
             if no_think:
                 round_f["thinking"] = "false"
-            msg = self._stream_chat(round_f, messages, use_tools, emit)
+            if local_task or small:
+                round_f["_localinf_stream"] = True
+            compact = small and jb_small.qwen_answer_only(f, events, messages)
+            if small:
+                if compact or (briefing and events):
+                    use_tools = None
+                if f.get("model") in ("lfm3-1.7b", "qwen4-35b") and not f.get("effort") and "thinking" not in f:
+                    round_f["thinking"] = "false"
+                jb_small.fit(messages, use_tools, small)
+                round_f["max_tokens"] = jb_small.reply_room(small, high_budget)
+                round_f["effort"] = round_f.get("effort") or "low"
+            ready = jb_small.first_reads(self, f, tools) if small and not events and use_tools else None
+            if briefing and not events:
+                ready = jb_small.briefing_calls(self)
+            prompt = jb_small.qwen_summary(messages) if compact else messages
+            if small and f.get("model") in {"lfm3-1.7b",jb_small.EXPERIMENT}:
+                # LFM3 accepts the effort cue in the system prompt. The phone
+                # recognizes only low/high as inference budget controls.
+                if round_f.get("effort") == "max":
+                    round_f["effort"] = "high"
+                if no_think and prompt[0]["content"].startswith("Reasoning effort:"):
+                    prompt = [dict(prompt[0], content=prompt[0]["content"].split("\n",1)[-1])] + prompt[1:]
+            msg = ready or self._stream_chat(round_f, prompt, use_tools, emit)
+            if small and isinstance(msg, str):
+                msg = jb_small.unreachable(msg)
             if self.agent_run_cancelled(session_id=sid):
                 cancelled = True
                 final_text = (msg.get("content") if isinstance(msg, dict) else "") or "Stopped."
@@ -849,6 +922,13 @@ class ChatMixin:
             # whole run doesn't die on one image.
             if isinstance(msg, str) and self._strip_image_blocks(messages):
                 msg = self._stream_chat(round_f, messages, use_tools, emit)
+            if local_task and not ready and (not isinstance(msg, dict)
+                               or msg.get("finish_reason") not in {"stop", "length", "tool_calls"}
+                               or (use_tools is None and msg.get("tool_calls"))
+                               or not (msg.get("tool_calls") or (msg.get("content") or "").strip())):
+                # The scheduler makes bounded retries only before any side effects.
+                # Never store a connection error or half an SSE response as a completed report.
+                raise RuntimeError("localinf did not complete the scheduled response")
             if msg is None:
                 final_text = self.local_reply(f.get("message", "")); emit({"delta": final_text}); break
             if isinstance(msg, str):
@@ -873,7 +953,7 @@ class ChatMixin:
                 if partial_answer:
                     final_text = partial_answer + final_text
                 if not final_text and finish == "length":
-                    if not high_budget:
+                    if not high_budget and (not small or jb_small.reply_room(small, True) > round_f["max_tokens"]):
                         high_budget = True
                         continue
                     if not no_think:
@@ -947,7 +1027,11 @@ class ChatMixin:
                     events.append(ev)
                     messages.append({"role": "tool", "tool_call_id": tc.get("id") or name, "content": msg_t})
                     continue
-                params = self._tool_call_params(fn)
+                params, refused = self._tool_call_params(fn), None
+                if small:
+                    params, refused = jb_small.prepare(self, name, params, tools, events)
+                    if briefing and name == "list_emails":
+                        params["unread_only"] = True
                 body = self._tool_body_from_params(name, params)
                 command = self.tool_command_summary(name, body, params=params)
                 # Claude-Code-style approval for commands in full mode. Creating a
@@ -983,7 +1067,11 @@ class ChatMixin:
                                         for t in json.loads((row or {}).get("tools_json") or "[]"))
                     # Mark before dispatch: even a failed write can have partly acted.
                     if not (read_action or read_name): self._task_write_performed = True
-                event = self._run_one_tool(root, name, body, f, allow_outside, readonly, params=params)
+                loaded = len(tools or [])
+                event = ({"tool": name, "command": command, "output": refused, "exit_code": 1} if refused else
+                         self._run_one_tool(root, name, body, f, allow_outside, readonly, params=params))
+                if small and len(tools) > loaded:
+                    jb_small.slim_found(tools, loaded)
                 if event is None:
                     event = {"tool": name, "command": command,
                              "output": f"The {name} tool is not available in this mode.", "exit_code": 1}
@@ -1010,7 +1098,10 @@ class ChatMixin:
                 if doc and event.get("exit_code") == 0:
                     emit({"_doc": doc, "_tool": event.get("tool")})
                 messages.append({"role": "tool", "tool_call_id": tc.get("id") or name,
-                                 "content": self._clip_tool_output(event.get("output") or "")})
+                                 "content": self._clip_tool_output(jb_small.shorten(event.get("output"), name, f.get("message")) if small
+                                                                   else event.get("output") or "")})
+                if briefing and event.get("exit_code") == 0:
+                    messages[-1]["content"] = jb_small.briefing_data(self, name, messages[-1]["content"])
                 # If the agent read an image, remember it — but DON'T append it
                 # here: a user vision message wedged between an assistant's
                 # tool_calls and their tool replies breaks the pairing and the
@@ -1549,13 +1640,13 @@ class ChatMixin:
         return reply
 
     def bot_run(self, f, emit=None):
-        """Run one agent turn OFF the HTTP/SSE path — for the Telegram bot and for
+        """Run one agent turn OFF the HTTP/SSE path — for queued Personal Agent replies and for
         manage_chats `send` (delegating into another chat). Persists the user and
         assistant messages and returns (reply, meta) where meta has the
         skills/memories/plugins/tool rows the chat footer would show.
 
-        `emit(obj)` (optional) receives the same live events run_agent emits — the
-        bot uses it to forward permission_request prompts to Telegram."""
+        `emit(obj)` (optional) receives the same live events run_agent emits, such as
+        permission_request prompts."""
         sid = f.get("session") or ""
         message = f.get("message", "")
         sess = self.store.one("select * from sessions where id=?", (sid,)) or {}
@@ -1577,12 +1668,13 @@ class ChatMixin:
                 captured["skills_used"] = obj.get("data") or []
             sink(obj)
 
-        # Lets the doc-edit / command gates ask for approval mid-run (routed to
-        # Telegram by the bot's emit). Request-scoped on a fresh Handler per turn.
+        # Lets the doc-edit / command gates ask for approval mid-run (through the
+        # caller's emit). Request-scoped on a fresh Handler per turn.
         self._perm_emit = _emit
         self._cancel_session_id = sid
         reply, _thinking, tool_events = self.run_agent(f, emit=_emit)
-        run_text_tools = (f.get("mode") or "").lower() == "agent"
+        run_text_tools = ((f.get("mode") or "").lower() == "agent"
+                          and not (sid == PHONE_SESSION_ID and jb_small.window(self, f)))
         reply, trailing = self.execute_ai_file_tools(sid, reply, f, run=run_text_tools)
         if run_text_tools and trailing:
             reply = self._text_tools_followup(f, reply, trailing, _emit) or reply

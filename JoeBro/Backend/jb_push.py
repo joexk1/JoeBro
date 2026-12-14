@@ -444,33 +444,25 @@ def send_push(store, title, body, session=None, category=None, data=None):
 
 # ---- Live Activity push (ends the Dynamic Island when work finishes) -----------------
 
-_ACTIVITY_SCHEMA_DONE = set()
-
-
 def _activity_schema(store):
-    """push_activities gains install_id/activity_id; push_start_tokens is new. Idempotent."""
-    key = id(store)
-    if key in _ACTIVITY_SCHEMA_DONE:
+    """Run migrations once per store, including when Python reuses a former store's id."""
+    if getattr(store, "_activity_schema_ready", False):
         return
-    store.exec("CREATE TABLE IF NOT EXISTS push_activities(token TEXT PRIMARY KEY, environment TEXT NOT NULL, updated_at REAL NOT NULL)")
-    for col in ("install_id", "activity_id"):
-        try:
-            store.exec("ALTER TABLE push_activities ADD COLUMN %s TEXT NOT NULL DEFAULT ''" % col)
-        except Exception:
-            pass
-    store.exec("""CREATE TABLE IF NOT EXISTS push_start_tokens(install_id TEXT PRIMARY KEY, token TEXT NOT NULL,
-        environment TEXT NOT NULL, updated_at REAL NOT NULL)""")
-    _ACTIVITY_SCHEMA_DONE.add(key)
+    with store.lock:
+        if getattr(store, "_activity_schema_ready", False):
+            return
+        store.exec("CREATE TABLE IF NOT EXISTS push_activities(token TEXT PRIMARY KEY, environment TEXT NOT NULL, updated_at REAL NOT NULL)")
+        store.exec("CREATE TABLE IF NOT EXISTS push_start_tokens(install_id TEXT PRIMARY KEY, token TEXT NOT NULL, "
+                   "environment TEXT NOT NULL, updated_at REAL NOT NULL)")
+        for table, columns in (("push_activities", ("install_id", "activity_id")), ("push_start_tokens", ("scene",))):
+            existing = {row["name"] for row in store.rows("PRAGMA table_info(%s)" % table)}
+            for column in columns:
+                if column not in existing:
+                    store.exec("ALTER TABLE %s ADD COLUMN %s TEXT NOT NULL DEFAULT ''" % (table, column))
+        store._activity_schema_ready = True
 
 
 _HEX_RX = re.compile(r"[a-fA-F0-9]{32,400}")
-
-
-def _start_scene_column(store):
-    try:
-        store.exec("ALTER TABLE push_start_tokens ADD COLUMN scene TEXT DEFAULT ''")
-    except Exception:
-        pass   # already there
 
 
 def register_activity(store, args):
@@ -480,7 +472,6 @@ def register_activity(store, args):
     if not isinstance(args, dict):
         raise PushError("invalid activity token")
     _activity_schema(store)
-    _start_scene_column(store)
     env = args.get("environment")
     install = str(args.get("install_id") or "")[:100]
     start = args.get("push_to_start_token")
@@ -511,8 +502,8 @@ def register_activity(store, args):
         if not isinstance(token, str) or not _HEX_RX.fullmatch(token):
             raise PushError("invalid activity token")
         aid = str(args.get("activity_id") or "")[:100]
-        if install and aid:   # a newer activity of the same install replaces its older update token
-            store.exec("DELETE FROM push_activities WHERE install_id=? AND activity_id=? AND token<>?", (install, aid, token.lower()))
+        if install:   # one active summary activity per install: retire any superseded token for this device
+            store.exec("DELETE FROM push_activities WHERE install_id=? AND token<>?", (install, token.lower()))
         store.exec("INSERT INTO push_activities(token,environment,updated_at,install_id,activity_id) VALUES(?,?,?,?,?) "
                    "ON CONFLICT(token) DO UPDATE SET updated_at=excluded.updated_at,environment=excluded.environment,"
                    "install_id=excluded.install_id,activity_id=excluded.activity_id", (token.lower(), env, now, install, aid))
@@ -531,7 +522,7 @@ def end_activities(store, headline="Done", state="done"):
     sent = 0
     # The content-state keys are fixed by the iOS JoeBroActivityAttributes; do not
     # rename them without changing the app. startedAt is seconds since 2001-01-01.
-    body = {"aps": {"timestamp": now, "event": "end", "dismissal-date": now + 300, "content-state": {
+    body = {"aps": {"timestamp": now, "event": "end", "dismissal-date": now, "content-state": {
         "count": 0, "runs": [], "startedAt": now - 978307200, "headline": headline, "finished": state}}}
     raw = json.dumps(body).encode()
     headers = {"authorization": "bearer " + auth, "apns-topic": config["bundle_id"] + ".push-type.liveactivity",
@@ -546,28 +537,6 @@ def end_activities(store, headline="Done", state="done"):
     return sent
 
 
-def update_activities(store, state, stale_in=300, priority=10):
-    """liveactivity UPDATE push to every registered activity (app in the background).
-    `state` is the ContentState dict; startedAt is seconds since 2001-01-01."""
-    rows = store.rows("SELECT * FROM push_activities")
-    if not rows:
-        return 0
-    config = _config(store)
-    auth = _provider_token(config)
-    now = int(time.time())
-    sent = 0
-    raw = json.dumps({"aps": {"timestamp": now, "event": "update", "stale-date": now + stale_in, "content-state": state}}).encode()
-    headers = {"authorization": "bearer " + auth, "apns-topic": config["bundle_id"] + ".push-type.liveactivity",
-               "apns-push-type": "liveactivity", "apns-priority": str(priority)}
-    for row in rows:
-        try:
-            code, _ = _post(_host(row["environment"]), row["token"], headers, raw)
-        except PushError:
-            continue
-        sent += code == 200
-        if code == 410:          # the activity is gone on the device
-            store.exec("DELETE FROM push_activities WHERE token=?", (row["token"],))
-    return sent
 
 
 def has_activities(store):
@@ -624,6 +593,7 @@ class LiveActivityPusher:
         self.last_struct = None
         self.last_update = self.last_struct_push = 0.0
         self.last_start = {}
+        self.started_in_run = set()
         self.started = None
         self.seen_tokens = set()
 
@@ -665,25 +635,27 @@ class LiveActivityPusher:
         if not runs:
             # Finishing updates the card in place and keeps its token: if work starts again soon the same card
             # is repopulated. It is only really ended after IDLE_END seconds without any run.
-            if self.last_sig not in (None, "[]"):
+            # A restart loses last_sig while the phone may still show the previous run.
+            if self.last_sig not in (None, "[]") or (self.last_sig is None and has_activities(self.store)):
                 self._finished_started = self.started or now
                 out["update"] = self._end(now, final=False)
                 self.idle_since = now
             elif getattr(self, "idle_since", None) and now - self.idle_since >= IDLE_END:
                 out["end"] = self._end(now)
                 self.idle_since = None
+                self.started_in_run.clear()
             self.last_sig, self.last_struct, self.started = "[]", None, None
             return out
         self.idle_since = None
         st = self.state(runs, now)
         sig = json.dumps([(r["id"], str(r.get("detail", ""))[:40], r.get("queued"), r.get("subagents", 0), bool(r.get("waiting"))) for r in runs])
         struct = json.dumps([(r["id"], r.get("subagents", 0), bool(r.get("waiting"))) for r in runs])
-        _start_scene_column(self.store)
         installs_with_activity = {r["install_id"] for r in self.store.rows("SELECT install_id FROM push_activities") if r["install_id"]}
         for row in self.store.rows("SELECT * FROM push_start_tokens"):
-            if row["install_id"] in installs_with_activity or now - self.last_start.get(row["install_id"], 0) < START_EVERY:
+            iid = row["install_id"]
+            if iid in installs_with_activity or iid in self.started_in_run or now - self.last_start.get(iid, 0) < START_EVERY:
                 continue
-            self.last_start[row["install_id"]] = now
+            self.last_start[iid] = now
             attrs = {"id": "agents", "destination": "joebro://agents"}
             scene = (row.get("scene") if hasattr(row, "get") else None) or self.scene
             if scene:
@@ -692,7 +664,9 @@ class LiveActivityPusher:
                                "attributes": attrs, "content-state": st, "stale-date": int(now) + 900,
                                "relevance-score": _relevance(st),
                                "alert": {"title": "JoeBro", "body": "%s started" % (runs[0].get("title") or "Agent")}}}
-            out["start"] += self._push("start", row, payload, 10)
+            if self._push("start", row, payload, 10):
+                out["start"] += 1
+                self.started_in_run.add(iid)
         changed = sig != self.last_sig
         fresh = {r["token"] for r in self.store.rows("SELECT token FROM push_activities")} - self.seen_tokens
         if fresh and now - self.last_update >= UPDATE_EVERY:    # a just-started activity gets the current state
@@ -724,7 +698,7 @@ class LiveActivityPusher:
             payload = {"aps": {"timestamp": int(now), "event": "update", "stale-date": int(now) + IDLE_END + 60,
                                "content-state": st}}
         else:
-            payload = {"aps": {"timestamp": int(now), "event": "end", "dismissal-date": int(now) + 60, "content-state": st}}
+            payload = {"aps": {"timestamp": int(now), "event": "end", "dismissal-date": int(now), "content-state": st}}
         n = 0
         for row in self.store.rows("SELECT * FROM push_activities"):
             n += self._push("update" if not final else "end", row, payload, 10)

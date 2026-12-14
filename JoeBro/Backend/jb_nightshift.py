@@ -45,8 +45,9 @@ RECENT_SESSIONS_TOOL = {"type": "function", "function": {
 START_SESSION_TOOL = {"type": "function", "function": {
     "name": "start_coding_session",
     "description": ("Start a coding agent on a repo right now, or resume the most recent session there, with a prompt. "
-                    "It runs in a terminal (tmux) on the computer that has the repo and shows up in the Agents list."),
+                    "Choose the host that owns the repo. Use send_to_coding_session for a specific existing thread."),
     "parameters": {"type": "object", "properties": {
+        "host": {"type": "string", "description": "exact computer id from the project or session listing"},
         "project": {"type": "string", "description": "project name or key from recent_coding_sessions"},
         "repo": {"type": "string", "description": "or: absolute repo path"},
         "agent": {"type": "string", "enum": ["claude", "codex", "opencode", "agy"]},
@@ -673,13 +674,17 @@ class NightShiftMixin:
     def start_coding_session_tool(self, body):
         args = self.parse_tool_args(body) if isinstance(body, str) else (body or {})
         repo, agent, resume_id, host = str(args.get("repo") or "").strip(), args.get("agent") or "", "", str(args.get("host") or "").strip()
+        requested_host = host.lower()
+        if str(args.get("permission") or "") not in worker.PERMISSIONS:
+            return "Could not start it: permission is ask, edits or full."
         p = self._night_find_project(args.get("project") or repo)
         sessions = jb_sharedmem.recent_sessions(self.store, p["key"], 10) if p else []
         if agent:
             sessions = [s for s in sessions if s["agent"] == agent]
         if host:
             sessions = [s for s in sessions if s["host"] == host]
-        if isinstance(args.get("resume"), str) and args["resume"].strip() not in ("", "true", "false"):
+        resume = str(args.get("resume") or "").strip().lower()
+        if isinstance(args.get("resume"), str) and resume not in ("", "true", "false"):
             # exact session: a recorded session id, or a coding-agent id (code:host:source:session)
             rid = args["resume"].strip()
             hit = next((x for x in jb_sharedmem.recent_sessions(self.store, None, 50) if x["id"] == rid or x["resume_id"] == rid), None)
@@ -693,7 +698,7 @@ class NightShiftMixin:
             if not hit:
                 return "No recorded session with that id to resume."
             repo, agent, resume_id, host = hit["repo"], hit["agent"], hit["resume_id"], hit.get("host") or host
-        elif args.get("resume"):
+        elif resume == "true":
             if not sessions:
                 return "No earlier session to resume there. Call again with resume=false to start a fresh one."
             last = sessions[0]
@@ -704,6 +709,21 @@ class NightShiftMixin:
         if not repo:
             return "I don't know where that project lives. Give me the repo path."
         try:
+            # Match the apps on configured hosts. Keep the node dispatcher for implicit
+            # placement and node-only hosts. Never retry a failed spawn via a second transport.
+            import jb_adapters
+            if requested_host and host.lower() != requested_host:
+                return "That session belongs to a different host. Check the session id and host."
+            if (requested_host
+                    and agent in ("claude", "codex", "opencode", "agy")
+                    and (host.lower() in jb_adapters.LOCAL_HOSTS or jb_adapters.ssh_alias(host))):
+                started = self.coding_start_pty({
+                    "host": host.lower(), "repo": repo, "agent": agent, "resume": resume_id,
+                    "prompt": args.get("prompt") or "", "permission": args.get("permission") or "",
+                })
+                if not started.get("ok") or not started.get("agent_id"):
+                    return "Could not confirm session start: %s" % (started.get("error") or "missing session id")
+                return "Submitted %s request for %s on %s (%s)." % ("resume" if resume_id else "start", agent, host, started["agent_id"])
             # No prompt on resume: it just reopens the session and you say what's next.
             r = self.night_add({"repo": repo, "prompt": args.get("prompt") or "", "agent": agent or "any",
                                 "host": host, "permission": str(args.get("permission") or ""), "title": (args.get("title") or "Session: " + str(args.get("prompt") or ""))[:60]},
@@ -717,7 +737,7 @@ class NightShiftMixin:
             while t["status"] in ("queued", "running") and time.time() < end and (t["status"] == "running" or any(node_seen(n) for n in watch)):
                 time.sleep(2)
                 t = self.night_out(self.night_task(r["id"]))
-        except (ValueError, LookupError) as exc:
+        except (ValueError, LookupError, OSError) as exc:
             return "Could not start it: %s" % exc
         if t["status"] == "launched":
             launch = (t["result"] or {}).get("launch") or {}
@@ -755,11 +775,18 @@ class NightShiftMixin:
                 return "Which session? Give me an id from coding_agents or recent_coding_sessions."
             sid = last[0]["resume_id"] or last[0]["id"]
             row = self.store.one("SELECT * FROM coding_agents WHERE id=?", (last[0]["id"],))
-        if row and row["status"] != "ended":
+        if row and (row["status"] != "ended" or row.get("provider_session_id")):
             try:
                 r = self.coding_send(row["id"], text)
             except ValueError as exc:
                 return "Could not send it: %s" % exc
+            if not r.get("ok", True) or r.get("delivered") not in ("terminal", "queued", "structured"):
+                return "Could not confirm delivery: %s" % (r.get("error") or r.get("detail") or "unknown delivery state")
+            target = "%s on %s" % (row["name"], row["host"])
+            if r.get("via") == "structured" or r["delivered"] == "structured":
+                if r["delivered"] == "queued":
+                    return "Queued for %s behind its current turn." % target
+                return "Sent to %s for processing." % target
             if r.get("delivered") == "terminal":
                 return "Sent to %s on %s (typed into its terminal)." % (row["name"], row["host"])
             if row["status"] in ("running", "waiting"):

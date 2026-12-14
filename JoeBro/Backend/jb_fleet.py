@@ -11,7 +11,7 @@ Three things the chat loop can't do on its own:
   assistant.
 * **the inbox** is how anything in the backend reaches you: a finished agent,
   the pulse, a scheduled task. It is written to the inbox first, then pushed
-  (or sent to Telegram) when those are set up.
+  when push is set up.
 
 ponytail: threads, not a queue/worker service. A handful of concurrent agents
 on one Mac is what a semaphore is for; reach for a real queue when you want
@@ -70,16 +70,16 @@ class FleetMixin:
     PHONE_CHAT_KINDS = frozenset({"personal_task", "personal_reply"})
 
     def notify(self, body, title="", kind="note", source="", channel="auto", session=None, message_id=None, metadata=None):
-        """Deliver a message to the user: inbox row (or a phone-chat message), then push, then Telegram.
+        """Deliver a message to the user: inbox row (or a phone-chat message), then push.
 
-        The inbox is the record (the apps read it); push and Telegram are the
-        delivery. A failed delivery never loses the message, because the row is
-        written first. With no push key and no bot, the message just stays here.
+        The inbox is the record (the apps read it); push is the delivery. A failed
+        delivery never loses the message, because the row is written first. With no
+        push key, the message just stays here.
         A notice that belongs to the phone agent's chat is saved there instead
         (pass `message_id` when the caller already saved it) and pushed once per device."""
         body = (body or "").strip()
-        if channel not in ("auto", "mobile", "telegram", "inbox"):
-            raise ValueError("Notification channel must be auto, mobile, telegram or inbox")
+        if channel not in ("auto", "mobile", "inbox"):
+            raise ValueError("Notification channel must be auto, mobile or inbox")
         if not body:
             return {"ok": False, "detail": "empty message"}
         coding = kind == "coding" or kind.startswith("coding_")
@@ -115,31 +115,7 @@ class FleetMixin:
                                      category="PERSONAL_MESSAGE" if personal else None, data=push_data)
             except Exception:
                 delivery = {"channel": "mobile", "delivered": False, "detail": "Mobile push unavailable"}
-        if channel == "telegram" or (channel == "auto" and not personal and not delivery.get("delivered")):
-            mobile_detail = delivery.get("detail")
-            delivery = {"channel": "telegram", "delivered": self.push_telegram(body, title)}
-            if not delivery["delivered"]:
-                delivery["detail"] = mobile_detail or "Telegram push unavailable; saved to inbox"
         return {"ok": True, "id": nid, "delivered": bool(delivery.get("delivered")), "delivery": delivery}
-
-    def push_telegram(self, body, title=""):
-        """Best-effort push to the Telegram bot's chat. Returns whether it went."""
-        try:
-            token = (self.pref("bot_token") or "").strip()
-            if not token or not self.pref("bot_enabled"):
-                return False
-            chat_id = (self.pref("bot_push_chat_id") or "").strip()
-            if not chat_id:
-                # Fall back to the first allowlisted id — the usual single-user case.
-                ids = [s.strip() for s in str(self.pref("bot_allowed_ids") or "").replace(";", ",").split(",")]
-                chat_id = next((i for i in ids if i), "")
-            if not chat_id:
-                return False
-            from jb_telegram import _send
-            _send(token, chat_id, (f"**{title}**\n" if title else "") + body, html=True)
-            return True
-        except Exception:
-            return False
 
     def inbox_rows(self, unread_only=False, limit=50):
         q = "select * from inbox" + (" where read=0" if unread_only else "")
@@ -517,20 +493,6 @@ class FleetMixin:
         except Exception:
             return False
 
-    def pulse_due(self, now=None):
-        cfg = self.pulse_config()
-        if not cfg["enabled"]:
-            return False
-        if self._in_quiet_hours(cfg["quiet_hours"], now):
-            return False
-        last = cfg["last_run"]
-        if not last:
-            return True
-        try:
-            gap = (now or datetime.now().astimezone()) - datetime.fromisoformat(str(last).replace("Z", "+00:00"))
-            return gap.total_seconds() >= max(5, cfg["interval_minutes"]) * 60
-        except Exception:
-            return True
 
     def _pulse_recent_reports(self, limit=6):
         rows = self.store.rows(

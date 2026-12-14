@@ -1131,7 +1131,7 @@ PHONE_TOOL_SCHEMAS = [
          "steps": {"type": "string", "description": "set: the steps, one per line"},
          "text": {"type": "string", "description": "add: the new step; done/doing/blocked: which step (text match)"},
          "step": {"type": "string", "description": "done/doing/blocked: the step NUMBER from a previous get (or omit on `done` for the next unfinished one)"}}, ["action"]),
-    _fn("remind_me", "Set a ONE-OFF reminder that notifies the user's phone at a specific time (push when it is set up, Telegram as the fallback, the Inbox always). For 'remind me at 6 to call the bank', 'nudge me in 20 minutes'. Resolve the user's words into an absolute ISO-8601 datetime yourself. For anything RECURRING use manage_tasks or personal_task_create instead.",
+    _fn("remind_me", "Set a ONE-OFF reminder that notifies the user's phone at a specific time (push when it is set up, the Inbox always). For 'remind me at 6 to call the bank', 'nudge me in 20 minutes'. Resolve the user's words into an absolute ISO-8601 datetime yourself. For anything RECURRING use manage_tasks or personal_task_create instead.",
         {"text": {"type": "string", "description": "what to remind them of, in their words ('call the bank')"},
          "at": {"type": "string", "description": "absolute ISO-8601 datetime, e.g. 2026-09-29T18:00:00"},
          "in_minutes": {"type": "integer", "description": "alternative to `at`: fire this many minutes from now"}}, ["text"]),
@@ -1153,10 +1153,10 @@ PHONE_TOOL_SCHEMAS = [
              "at": {"type": "string"}, "timezone": {"type": "string"}, "quiet_hours": {"type": "string"},
              "topics": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
              "channel_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 3}}}}, ["action"]),
-    _fn("notify_me", "Send the user a requested phone notification now. auto uses push when configured, otherwise Telegram. mobile requires push; inbox only saves a message. Check the delivery result: APNs acceptance does not guarantee display on the device.",
+    _fn("notify_me", "Send the user a requested phone notification now. auto uses push when configured, otherwise only the Inbox. mobile requires push; inbox only saves a message. Check the delivery result: APNs acceptance does not guarantee display on the device.",
         {"message": {"type": "string", "description": "the message, written to be read on a phone"},
          "title": {"type": "string", "description": "optional short heading"},
-         "channel": {"type": "string", "enum": ["auto", "mobile", "telegram", "inbox"]}}, ["message"]),
+         "channel": {"type": "string", "enum": ["auto", "mobile", "inbox"]}}, ["message"]),
     _fn("manage_pulse", "The user's proactive background check: it runs on its own every so often, works through a plain-English checklist, and messages them only if something needs them. `set` with `add` is how a standing instruction ('tell me if an email from the bank arrives') gets added.",
         {"action": {"type": "string", "enum": ["get", "set", "run", "pause", "resume"], "description": "default get"},
          "add": {"type": "string", "description": "set: append one new standing instruction to the checklist"},
@@ -1587,12 +1587,6 @@ def mcp_call_tool(command, args, tool_name, arguments, timeout=MCP_CALL_TIMEOUT,
     return text, is_error
 
 
-class _ClosingConnection(sqlite3.Connection):
-    def __exit__(self, *exc):
-        try:
-            return super().__exit__(*exc)
-        finally:
-            self.close()
 
 
 class Store:
@@ -1605,7 +1599,6 @@ class Store:
         self.db_path = self.root / "joebro.sqlite3"
         self.lock = threading.RLock()
         self._local = threading.local()
-        self._conns: list = []
         self._init_db()
         # Provider API keys, the IMAP/SMTP password and the bot token all live in
         # this file in clear, so don't leave it group/world readable.
@@ -2014,6 +2007,10 @@ class Store:
         # Existing installs keep the row but get the current reflect protocol.
         db.execute("update tasks set prompt=? where title='Memory audit' and prompt != ?",
                    (memory_audit_prompt, memory_audit_prompt))
+        # Lean: there is no separate backend task runner any more. The audits are the Personal Agent's own
+        # housekeeping (its toolset, its thread, its proactivity pause), so they run as personal tasks.
+        db.execute("update tasks set scope='personal' where title in ('Skill audit','Memory audit','Morning email summary')"
+                   " and coalesce(scope,'general')='general'")
         if db.execute("select 1 from prefs where key='seeded_defaults_v1'").fetchone():
             db.commit()
             return   # already seeded once — only the upgrades above run for them
@@ -2059,16 +2056,17 @@ class Store:
             con.execute("PRAGMA busy_timeout=5000")
         except sqlite3.Error:
             pass
+        # ponytail: no global list of conns — the server spawns a thread per request, and
+        # holding every conn leaked ~1 fd per request (hit the 1024 limit). Thread-local
+        # storage is freed when the thread ends, which closes the conn.
         self._local.con = con
-        with self.lock:
-            self._conns.append(con)
         return con
 
     def close(self):
         with self.lock:
-            conns, self._conns = list(self._conns), []
+            con = getattr(self._local, "con", None)
             self._local = threading.local()
-        for c in conns:
+        for c in ([con] if con is not None else []):
             try:
                 c.close()
             except Exception:

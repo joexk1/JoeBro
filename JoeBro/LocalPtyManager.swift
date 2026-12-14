@@ -1,10 +1,8 @@
 import Darwin
 import Foundation
 
-/// Native macOS PTY manager for coding agents (T3 Code architecture).
-/// Used directly by JoeBro-Personal when starting/resuming coding agents on THIS Mac
-/// (so we never round-trip through a remote Pi backend or shoot blindly at Kitty),
-/// while still letting the agent's hooks report live status to the backend for iOS.
+/// This Mac's coding-agent CLIs: which are installed, plus the lookup/end of any app-owned PTY session.
+/// Every agent JoeBro starts now runs through the backend's structured adapters, so nothing spawns here.
 @MainActor
 final class LocalPtyManager {
     static let shared = LocalPtyManager()
@@ -211,156 +209,12 @@ final class LocalPtyManager {
         return defs.map { ($0.0, $0.1, resolveBinary($0.2) != nil) }
     }
 
-    func spawn(harness: String, cwd: String, prompt: String = "", model: String = "",
-               permission: String = "edits", resumeID: String = "", worktree: Bool = false,
-               hostSlug: String = "") throws -> Session {
-        let expanded = (cwd as NSString).expandingTildeInPath
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), isDir.boolValue else {
-            throw NSError(domain: "LocalPty", code: 1, userInfo: [NSLocalizedDescriptionKey: "Folder does not exist: \(expanded)"])
-        }
-        let binName: String = ["claude": "claude", "codex": "codex", "opencode": "opencode", "agy": "agy"][harness] ?? harness
-        guard let binPath = resolveBinary(binName) else {
-            throw NSError(domain: "LocalPty", code: 2, userInfo: [NSLocalizedDescriptionKey: "\(binName) is not installed on this Mac"])
-        }
-
-        let ptyID = "pty_" + String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(10).lowercased())
-        var runCwd = expanded
-        var branch = gitOutput(in: expanded, args: ["symbolic-ref", "--short", "-q", "HEAD"])
-
-        if worktree {
-            let wtRoot = (NSHomeDirectory() as NSString).appendingPathComponent(".local/share/joebro/worktrees")
-            try? FileManager.default.createDirectory(atPath: wtRoot, withIntermediateDirectories: true)
-            let wtPath = (wtRoot as NSString).appendingPathComponent(ptyID)
-            let wtBranch = "joebro/pty/\(ptyID)"
-            let head = gitOutput(in: expanded, args: ["rev-parse", "HEAD"])
-            if !head.isEmpty {
-                let p = Process()
-                p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-                p.arguments = ["-C", expanded, "worktree", "add", "-b", wtBranch, wtPath, head]
-                try? p.run(); p.waitUntilExit()
-                if p.terminationStatus == 0 {
-                    runCwd = wtPath
-                    branch = wtBranch
-                }
-            }
-        }
-
-        // Build CLI arguments matching jb_nightworker.session_argv
-        var args: [String] = []
-        switch harness {
-        case "claude":
-            if permission == "edits" { args += ["--permission-mode", "acceptEdits"] }
-            else if permission == "full" { args += ["--dangerously-skip-permissions"] }
-            if !resumeID.isEmpty { args += ["--resume", cleanResumeID(resumeID)] }
-            if !model.isEmpty { args += ["--model", model] }
-            if !prompt.isEmpty { args += prompt.hasPrefix("-") ? ["--", prompt] : [prompt] }
-        case "codex":
-            if permission == "edits" { args += ["-a", "on-request", "-s", "workspace-write"] }
-            else if permission == "full" { args += ["--dangerously-bypass-approvals-and-sandbox"] }
-            if !model.isEmpty { args += ["-m", model] }
-            if !resumeID.isEmpty { args += ["resume", cleanResumeID(resumeID)] }
-            if !prompt.isEmpty { args += prompt.hasPrefix("-") ? ["--", prompt] : [prompt] }
-        case "opencode":
-            if !resumeID.isEmpty { args += ["--session", cleanResumeID(resumeID)] }
-            if !model.isEmpty { args += ["-m", model] }
-            if !prompt.isEmpty { args += ["--prompt", prompt] }
-        case "agy":
-            if permission == "edits" { args += ["--mode", "accept-edits"] }
-            else if permission == "full" { args += ["--dangerously-skip-permissions"] }
-            if !resumeID.isEmpty { args += ["--resume", cleanResumeID(resumeID)] }
-            if !model.isEmpty { args += ["--model", model] }
-            if !prompt.isEmpty { args += ["--prompt-interactive", prompt] }
-        default:
-            if !prompt.isEmpty { args.append(prompt) }
-        }
-
-        var masterFD: Int32 = -1
-        var slaveFD: Int32 = -1
-        var ws = winsize(ws_row: 36, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0)
-        guard openpty(&masterFD, &slaveFD, nil, nil, &ws) == 0 else {
-            throw NSError(domain: "LocalPty", code: 3, userInfo: [NSLocalizedDescriptionKey: "Failed to allocate PTY"])
-        }
-
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: binPath)
-        proc.arguments = args
-        proc.currentDirectoryURL = URL(fileURLWithPath: runCwd)
-        let slaveHandle = FileHandle(fileDescriptor: slaveFD, closeOnDealloc: true)
-        proc.standardInput = slaveHandle
-        proc.standardOutput = slaveHandle
-        proc.standardError = slaveHandle
-
-        // Strip enclosing multiplexer vars (T3 Code TERMINAL_ENV_BLOCKLIST)
-        let blocked: Set<String> = [
-            "PORT", "ELECTRON_RENDERER_PORT", "ELECTRON_RUN_AS_NODE",
-            "TMUX", "TMUX_PANE", "STY", "WINDOW", "ZELLIJ", "ZELLIJ_SESSION_NAME",
-            "ZELLIJ_PANE_ID", "KITTY_WINDOW_ID", "KITTY_LISTEN_ON", "KITTY_PID", "ITERM_SESSION_ID",
-        ]
-        var env = ProcessInfo.processInfo.environment.filter { !blocked.contains($0.key) }
-        env["PATH"] = augmentedPath()
-        env["TERM"] = "xterm-256color"
-        env["COLORTERM"] = "truecolor"
-        env["JOEBRO_PTY_SESSION_ID"] = ptyID
-        env["JOEBRO_HARNESS"] = harness
-        proc.environment = env
-
-        do {
-            try proc.run()
-        } catch {
-            Darwin.close(masterFD)
-            throw error
-        }
-
-        let effectiveHost = hostSlug.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "mac"
-            : hostSlug.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let cleanedResume = cleanResumeID(resumeID)
-        let aid = "code:\(effectiveHost):\(harness):\(ptyID)"
-        let sess = Session(ptyID: ptyID, harness: harness, hostSlug: effectiveHost, resumeID: cleanedResume,
-                           cwd: runCwd, branch: branch, pid: proc.processIdentifier, masterFD: masterFD, agentID: aid)
-        sess.onExit = { [weak self] exited in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let wasTracked = self.sessions.removeValue(forKey: exited.ptyID) != nil
-                self.byAgentID = self.byAgentID.filter { $0.value != exited.ptyID }
-                guard wasTracked else { return }
-                let sid = exited.agentID.split(separator: ":", maxSplits: 3).last.map(String.init) ?? exited.ptyID
-                _ = try? await APIClient.shared.sendJSON("api/coding-agents/event", body: [
-                    "source": exited.harness,
-                    "host": exited.hostSlug,
-                    "session_id": sid,
-                    "event": "end",
-                    "pid": Int(exited.pid),
-                    "pty_id": exited.ptyID,
-                ])
-                await AgentNav.shared.refresh()
-            }
-        }
-        proc.terminationHandler = { [weak sess] _ in
-            sess?.markExited()
-        }
-        sessions[ptyID] = sess
-        byAgentID[aid] = ptyID
-        if !cleanedResume.isEmpty {
-            byAgentID["code:\(effectiveHost):\(harness):\(cleanedResume)"] = ptyID
-        }
-        return sess
-    }
-
     func end(agentID: String) -> Bool {
         guard let s = session(for: agentID) else { return false }
         s.close()
         sessions.removeValue(forKey: s.ptyID)
         byAgentID = byAgentID.filter { $0.value != s.ptyID }
         return true
-    }
-
-    private func cleanResumeID(_ raw: String) -> String {
-        if raw.hasPrefix("code:") {
-            return raw.split(separator: ":", maxSplits: 3).last.map(String.init) ?? raw
-        }
-        return raw
     }
 
     private func augmentedPath() -> String {
@@ -385,18 +239,4 @@ final class LocalPtyManager {
         return nil
     }
 
-    private func gitOutput(in dir: String, args: [String]) -> String {
-        let p = Process()
-        let pipe = Pipe()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        p.arguments = ["-C", dir] + args
-        p.standardOutput = pipe
-        p.standardError = FileHandle.nullDevice
-        do {
-            try p.run(); p.waitUntilExit()
-            guard p.terminationStatus == 0 else { return "" }
-            return String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        } catch { return "" }
-    }
 }

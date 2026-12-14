@@ -91,7 +91,7 @@ def classify(item, now=None, level="important", known=()):
             if (due - now).total_seconds() / 60 <= 30:
                 return True, "deadline_today", "reminder due"
         return False, "", "not due"
-    if src in ("email", "mail", "whatsapp", "message", "messages", "telegram"):
+    if src in ("email", "mail", "whatsapp", "message", "messages"):
         if is_bulk(item):
             return False, "", "bulk"
         text = f"{item.get('title') or ''} {item.get('text') or ''}"

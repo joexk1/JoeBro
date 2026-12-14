@@ -372,3 +372,22 @@ struct JoeBroMark: View {
             .accessibilityLabel("JoeBro")
     }
 }
+
+/// The JoeBro logo's J, exactly (from assets/joebro_logo.svg): a round-capped hook plus its dot.
+struct JoeBroJ: Shape {
+    func path(in rect: CGRect) -> Path {
+        // Logo coordinates; the J (stroke 64 included) spans x 168...344, y 100...416.
+        let box = CGRect(x: 168, y: 100, width: 176, height: 316)
+        let s = min(rect.width / box.width, rect.height / box.height)
+        let ox = rect.midX - box.midX * s, oy = rect.midY - box.midY * s
+        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: ox + x * s, y: oy + y * s) }
+        var hook = Path()
+        hook.move(to: p(312, 216))
+        hook.addLine(to: p(312, 328))
+        hook.addArc(center: p(256, 328), radius: 56 * s, startAngle: .degrees(0), endAngle: .degrees(180), clockwise: false)
+        hook.addLine(to: p(200, 304))
+        var out = hook.strokedPath(StrokeStyle(lineWidth: 64 * s, lineCap: .round))
+        out.addEllipse(in: CGRect(origin: p(280, 100), size: CGSize(width: 64 * s, height: 64 * s)))
+        return out
+    }
+}

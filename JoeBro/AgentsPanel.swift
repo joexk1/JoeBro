@@ -296,41 +296,6 @@ struct AgentsPanel: View {
     private func resume(_ run: AgentRun) async {
         resuming = true; resumeNote = nil
         defer { resuming = false }
-        let hostLower = run.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let isLocalMac = hostLower.isEmpty || hostLower == "mac" || hostLower == "this-mac" || hostLower == "local"
-            || (Flavor.isPersonal && !Flavor.deviceName.isEmpty && hostLower == Flavor.deviceName.lowercased())
-        if Flavor.isPersonal && isLocalMac && !run.cwd.isEmpty {
-            do {
-                let harness = run.harness.isEmpty ? "claude" : run.harness
-                let hostSlug = (hostLower.isEmpty || hostLower == "this-mac" || hostLower == "local" || hostLower == Flavor.deviceName.lowercased())
-                    ? "mac" : hostLower
-                let sess = try LocalPtyManager.shared.spawn(
-                    harness: harness,
-                    cwd: run.cwd,
-                    resumeID: run.id,
-                    hostSlug: hostSlug
-                )
-                let resp = try? await APIClient.shared.sendJSON("api/coding-agents/event", body: [
-                    "source": harness,
-                    "host": hostSlug,
-                    "session_id": sess.ptyID,
-                    "event": "start",
-                    "cwd": sess.cwd,
-                    "model": run.model,
-                    "pid": Int(sess.pid),
-                    "pty_id": sess.ptyID,
-                    "term": "joebro-pty",
-                ])
-                let canonicalID = (resp?["id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? sess.agentID
-                LocalPtyManager.shared.linkAgentID(ptyID: sess.ptyID, agentID: canonicalID)
-                await AgentNav.shared.refresh()
-                AgentNav.shared.open(canonicalID); store.activeTab = .chat
-                return
-            } catch {
-                resumeNote = error.localizedDescription
-                return
-            }
-        }
         do {
             let r = try await APIClient.shared.sendJSON("api/coding-agents/start", body: ["resume": run.id])
             guard (r["ok"] as? Bool) == true else { resumeNote = r["detail"] as? String ?? "Couldn't resume"; return }

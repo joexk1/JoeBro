@@ -145,7 +145,7 @@ class AgentsMixin:
         mode = (f.get("mode") or "").lower()
         if not mode and sid:       # no explicit mode on the request: the session's own
             mode = ((self.store.one("select mode from sessions where id=?", (sid,)) or {}).get("mode") or "").lower()
-        if mode != "agent" or not sid or sid == PHONE_SESSION_ID or sid.startswith(("bot_tg_", "task_session_", "pulse_")):
+        if mode != "agent" or not sid or sid == PHONE_SESSION_ID or sid.startswith(("task_session_", "pulse_")):
             return ""
         try:
             other = self.store.one(
@@ -313,15 +313,6 @@ class AgentsMixin:
                     pass
         return n
 
-    def cleanup_orphan_agents(self):
-        """One-off: drop agent rows whose session_id names a session that no
-        longer exists. Empty session_id is left alone."""
-        rows = self.store.rows(
-            "select id from agents where coalesce(session_id,'')!='' "
-            "and session_id not in (select id from sessions)")
-        for r in rows:
-            self.store.exec("delete from agents where id=?", (r["id"],))
-        return len(rows)
 
     def cancel_session_run(self, session_id):
         """The chat Stop button. Cancels whatever registry run owns this session,

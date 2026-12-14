@@ -216,8 +216,6 @@ struct EditorPane: View {
                         }
                         .frame(width: 110, alignment: .leading)
                     }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
                     .fixedSize()
                     Rectangle().fill(JB.line).frame(width: 1, height: 14).padding(.horizontal, 4)
                     fmtButton("bold", "Bold (⌘B)") { richCommands.bold() }

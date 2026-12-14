@@ -1,27 +1,5 @@
 import SwiftUI
 
-/// Panel chrome with a JBIcon glyph (PanelChrome takes an SF symbol name only).
-struct ExtrasShell<Actions: View, Content: View>: View {
-    let title: String
-    let glyph: JBGlyph
-    @ViewBuilder var actions: Actions
-    @ViewBuilder var content: Content
-
-    var body: some View {
-        VStack(spacing: JB.s3) {
-            HStack(spacing: 10) {
-                JBIcon(glyph, size: 16).foregroundStyle(JB.accent)
-                Text(title).font(.jb(14, .semibold)).tracking(-0.2).foregroundStyle(JB.ink)
-                Spacer()
-                actions
-            }
-            .padding(.horizontal, JB.s4).padding(.vertical, 10)
-            .jbSurface(.chrome, radius: JB.rPanel)
-            content.frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-}
-
 /// Small icon-only toolbar button.
 struct ExtrasIconButton: View {
     let symbol: String
@@ -90,49 +68,3 @@ func chooseFolder(into path: Binding<String>) {
     #endif
 }
 
-/// Agent / model / computer / folder: shared by Night Shift and coding-agent tasks.
-struct CodingTargetFields: View {
-    @Binding var agent: String
-    @Binding var model: String
-    @Binding var host: String
-    @Binding var repo: String
-    var hosts: [NightHost] = []
-    static let models = ["claude": ["opus", "sonnet", "haiku"], "codex": ["gpt-5-codex", "gpt-5"],
-                         "opencode": ["qwen3-coder:30b", "llama3.3:70b", "deepseek-v3.2"],
-                         "agy": ["gemini-4-neon-high", "gemini-4-carbon-medium", "gemini-3.8-flash-high"], "any": []]
-    @FocusState private var repoFocus: Bool
-    var body: some View {
-        VStack(alignment: .leading, spacing: JB.s3) {
-            HStack(spacing: JB.s3) {
-                ExtrasField(label: "Agent") {
-                    Picker("", selection: $agent) {
-                        Text("Claude Code").tag("claude"); Text("Codex").tag("codex"); Text("OpenCode").tag("opencode"); Text("Antigravity").tag("agy"); Text("Any").tag("any")
-                    }.labelsHidden()
-                }
-                ExtrasField(label: "Model") {
-                    Picker("", selection: $model) {
-                        Text("Default").tag("")
-                        ForEach(Self.models[agent] ?? [], id: \.self) { Text($0).tag($0) }
-                    }.labelsHidden()
-                }
-                if hosts.count > 1 {
-                    ExtrasField(label: "Runs on") {
-                        Picker("", selection: $host) {
-                            ForEach(hosts) { h in Text(h.up == false ? h.label + " (offline)" : h.label).tag(h.id) }
-                        }.labelsHidden()
-                    }
-                }
-            }
-            .onChange(of: agent) { model = "" }
-            .onAppear { if host.isEmpty, let l = hosts.first(where: { $0.local == true }) { host = l.id } }
-            ExtrasField(label: "Folder") {
-                HStack(spacing: 6) {
-                    TextField("/path/to/repo", text: $repo).focused($repoFocus).jbField(focused: repoFocus)
-                    if host.isEmpty || hosts.first(where: { $0.id == host })?.local == true {
-                        ExtrasIconButton(symbol: "folder", help: "Choose folder") { chooseFolder(into: $repo) }
-                    }
-                }
-            }
-        }
-    }
-}

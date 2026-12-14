@@ -39,6 +39,10 @@ struct MobileSettingsTab: View {
     @State private var heartbeatInterval = 30
     @State private var pulseOn = false
     @State private var pulseInterval = 60
+    @State private var liveModel = "lfm3-audio-2b"
+    @State private var liveEndpointURL = ""
+    @State private var liveAPIKey = ""
+    @State private var liveNote: String?
 
     var body: some View {
         Form {
@@ -64,10 +68,8 @@ struct MobileSettingsTab: View {
             #else
             Section("Phone access") {
                 Toggle("Let my phone connect", isOn: $enabled)
-                Picker("Reachable over", selection: $bind) {
-                    Text("Tailscale only (recommended)").tag("tailscale")
-                    Text("Wi-Fi and Tailscale").tag("all")
-                    Text("This Wi-Fi network only").tag("lan")
+                LabeledContent("Reachable over") {
+                    JBSelect($bind, [("tailscale", "Tailscale only (recommended)"), ("all", "Wi-Fi and Tailscale"), ("lan", "This Wi-Fi network only")])
                 }
                 Text(enabled ? "Listening on \(urls.first?.url ?? "…")" : "Off")
                     .font(.jbCaption).foregroundStyle(JB.ink2)
@@ -232,9 +234,23 @@ struct MobileSettingsTab: View {
     }
 
     private var agentSection: some View {
-        Section("Personal agent (JoeBro on iPhone)") {
+        Section("Personal agent (JoeBro)") {
             TextField("Agent name", text: $agentName)
                 .onSubmit { pref("phone_agent_name", agentName) }
+            Picker("Live model", selection: $liveModel) {
+                Text("LFM3 Audio 2B").tag("lfm3-audio-2b")
+            }
+            .onChange(of: liveModel) { pref("live_model", liveModel) }
+            TextField("Live endpoint URL (optional)", text: $liveEndpointURL)
+                .onSubmit { saveLiveEndpoint() }
+            SecureField("Live API key (optional)", text: $liveAPIKey)
+                .onSubmit { saveLiveEndpoint() }
+            HStack {
+                Button("Save live endpoint") { saveLiveEndpoint() }
+                if let liveNote {
+                    Text(liveNote).font(.jbCaption).foregroundStyle(JB.ink2)
+                }
+            }
             Toggle("Let the personal agent run commands", isOn: $allowFull)
                 .onChange(of: allowFull) { pref("mobile_allow_full", allowFull) }
             Toggle("Show the phone chat in my sidebar", isOn: $showSession)
@@ -293,6 +309,9 @@ struct MobileSettingsTab: View {
             location = p["location_enabled"]?.boolValue ?? false
             museLearn = p["muse_auto_learn"]?.boolValue ?? true
             heartbeatInterval = p["heartbeat_interval_minutes"]?.intValue ?? 30
+            if let lm = p["live_model"]?.stringValue, !lm.isEmpty { liveModel = lm }
+            liveEndpointURL = p["live_endpoint_url"]?.stringValue ?? ""
+            liveAPIKey = p["live_api_key"]?.stringValue ?? ""
         }
         if let h: JSONValue = try? await api.getJSON("api/heartbeat") {
             heartbeatOn = h["enabled"]?.boolValue ?? false
@@ -341,6 +360,15 @@ struct MobileSettingsTab: View {
     private func pref(_ key: String, _ value: Any?) {
         guard loaded else { return }
         Task { await APIClient.shared.setPref(key, value: value) }
+    }
+
+    private func saveLiveEndpoint() {
+        Task {
+            await APIClient.shared.setPref("live_model", value: liveModel)
+            await APIClient.shared.setPref("live_endpoint_url", value: liveEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines))
+            await APIClient.shared.setPref("live_api_key", value: liveAPIKey.trimmingCharacters(in: .whitespacesAndNewlines))
+            liveNote = "Saved"
+        }
     }
 
     private func pulse(_ body: [String: Any]) {

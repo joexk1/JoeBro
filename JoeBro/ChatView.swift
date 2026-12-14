@@ -12,8 +12,7 @@ struct ChatView: View {
     @State private var visibleCount = 60
     @State private var dragStartWidth: CGFloat?
     @State private var dropTargeted = false
-    @State private var rowsSettled = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var showLiveVoice = false
 
     var body: some View {
         GeometryReader { geo in
@@ -41,7 +40,11 @@ struct ChatView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
 
-                ComposerView()
+                ComposerView(onOpenLive: store.selectedSessionID == personalSessionID ? {
+                    withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
+                        showLiveVoice = true
+                    }
+                } : nil)
                     .frame(maxWidth: 860)
                     .frame(maxWidth: .infinity)
 
@@ -120,18 +123,18 @@ struct ChatView: View {
         }
         }
         .animation(.spring(duration: 0.25), value: splits)
+        .overlay { liveVoiceOverlay }
         }
         .animation(.spring(duration: 0.32), value: store.editorVisible)
         .onChange(of: store.selectedSessionID) {
             visibleCount = 60
-            // Opening a chat should not animate its whole history in.
-            rowsSettled = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { rowsSettled = true }
+            nearBottom = true
         }
-        .task {
-            try? await Task.sleep(for: .milliseconds(600))
-            rowsSettled = true
+        #if DEBUG
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("jbDemoLiveVoice"))) { n in
+            showLiveVoice = (n.object as? Bool) ?? true
         }
+        #endif
         .sheet(isPresented: $renaming) {
             VStack(spacing: 14) {
                 Text("Rename chat")
@@ -173,6 +176,8 @@ struct ChatView: View {
         renaming = false
     }
 
+    @State private var confirmClear = false
+
     private var header: some View {
         HStack(spacing: 10) {
             Button {
@@ -183,60 +188,30 @@ struct ChatView: View {
             .buttonStyle(JBIconButtonStyle(size: 26))
             .help("Toggle sidebar")
 
-            // Title dropdown — Rename / Compact / Copy / PDF / Save to Documents
             JBMenu {
-                Button {
-                    renameText = currentTitle
-                    renaming = true
-                } label: {
-                    Label("Rename", systemImage: "pencil")
-                }
-                Button {
-                    store.compactChat()
-                } label: {
-                    Label("Compact Chat", systemImage: "arrow.down.right.and.arrow.up.left")
-                }
-                .disabled(store.messages.count < 6)
-                Button {
-                    store.copyChat()
-                } label: {
-                    Label("Copy Chat", systemImage: "doc.on.doc")
-                }
-                Button {
-                    exportingPDF = true
-                    Task {
-                        pdfPreview = await store.exportChatPDF()
-                        exportingPDF = false
-                    }
-                } label: {
-                    Label("PDF", systemImage: "doc.richtext")
-                }
-                Button {
-                    store.saveChatToDocuments()
-                } label: {
-                    Label("Save to Documents", systemImage: "doc.badge.plus")
-                }
+                Button { store.compactChat() } label: { Label("Compact", systemImage: "arrow.down.right.and.arrow.up.left") }
+                    .disabled(store.compacting || store.isStreaming)
+                Button(role: .destructive) { confirmClear = true } label: { Label("Clear chat…", systemImage: "trash") }
+                    .disabled(store.isStreaming)
             } label: {
-                HStack(spacing: 5) {
-                    Text(currentTitle)
-                        .font(.jb(14, .medium))
-                        .foregroundStyle(JB.ink)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.down")
-                        .font(.jb(8, .semibold))
-                        .foregroundStyle(JB.ink3)
+                HStack(spacing: 7) {
+                    JoeBroJ().fill(JB.ink).frame(width: 15, height: 15)
+                    Text("Personal Agent").font(.jb(14, .medium)).foregroundStyle(JB.ink).lineLimit(1)
+                    Image(systemName: "chevron.down").font(.jb(9, .semibold)).foregroundStyle(JB.ink3)
                 }
+                .padding(.horizontal, 6).padding(.vertical, 3)
+                .contentShape(Rectangle())
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .disabled(store.selectedSessionID == nil)
 
-            if !store.messages.isEmpty {
-                Text("\(store.messages.count)")
-                    .font(.jb(11))
-                    .foregroundStyle(JB.ink3)
-                    .help("Messages in this chat")
+            if confirmClear {
+                HStack(spacing: 8) {
+                    Text("Clear the whole chat?").font(.jb(12)).foregroundStyle(JB.ink2)
+                    Button("Clear") { confirmClear = false; store.clearPersonalAgent() }
+                        .buttonStyle(.plain).font(.jb(12, .semibold)).foregroundStyle(JB.danger)
+                    Button("Cancel") { confirmClear = false }
+                        .buttonStyle(.plain).font(.jb(12)).foregroundStyle(JB.ink3)
+                }
+                .transition(.opacity)
             }
 
             if store.compacting || exportingPDF {
@@ -283,7 +258,7 @@ struct ChatView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .jbSurface(.chrome, radius: JB.rPanel)
+        .jbHeaderBar()
     }
 
     private struct ChatPDFWrap: Identifiable {
@@ -418,6 +393,27 @@ struct ChatView: View {
         return result
     }
 
+    @ViewBuilder
+    private var liveVoiceOverlay: some View {
+        if showLiveVoice {
+            MacLiveVoiceView(
+                onTurnSaved: { Task { await store.loadHistory(for: personalSessionID) } },
+                onClose: {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                        showLiveVoice = false
+                    }
+                    Task {
+                        await store.loadHistory(for: personalSessionID)
+                        try? await Task.sleep(for: .milliseconds(600))
+                        await store.loadHistory(for: personalSessionID)
+                    }
+                }
+            )
+            .transition(.opacity.combined(with: .scale(scale: 0.96)))
+            .zIndex(5)
+        }
+    }
+
     private var messageList: some View {
         let rows = groupedMessages
         return ScrollViewReader { proxy in
@@ -446,59 +442,25 @@ struct ChatView: View {
                             .equatable()
                             .padding(.top, row.gap)
                             .id(row.message.id)
-                            .transition(.opacity.combined(with: .offset(y: 6)))
                     }
                     Color.clear.frame(height: 1).id("bottom")
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 8)
-                .animation(rowsSettled && !reduceMotion ? JB.smooth : nil, value: rows.count)
                 .frame(maxWidth: 860)
                 .frame(maxWidth: .infinity)
             }
             .scrollIndicators(.never)
-            .defaultScrollAnchor(.bottom)
+            .defaultScrollAnchor(.bottom, for: .alignment)
             .clipShape(RoundedRectangle(cornerRadius: JB.rPanel, style: .continuous))
-            .onScrollGeometryChange(for: Bool.self) { geo in
-                geo.contentOffset.y + geo.containerSize.height >= geo.contentSize.height - 80
-            } action: { _, isNear in
-                nearBottom = isNear
-            }
+            .jbJumpToBottom(atEnd: $nearBottom) { withAnimation(JB.smooth) { proxy.scrollTo("bottom", anchor: .bottom) } }
             .onChange(of: store.messages.count) {
-                proxy.scrollTo("bottom", anchor: .bottom)
-            }
-            .onChange(of: store.selectedSessionID) {
-                // History lands async; jump once layout settles
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                // Sending your own message returns to the end even when reading older history.
+                if !nearBottom, store.messages.last?.isUser == true {
+                    nearBottom = true
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }
-            // Opening/closing the editor pane reflows the chat column —
-            // restore the bottom anchor instead of landing mid-transcript.
-            .onChange(of: store.editorVisible) {
-                if nearBottom {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.36) {
-                        proxy.scrollTo("bottom", anchor: .bottom)
-                    }
-                }
-            }
-            .overlay(alignment: .bottom) {
-                if !nearBottom {
-                    Button {
-                        withAnimation(JB.smooth) {
-                            proxy.scrollTo("bottom", anchor: .bottom)
-                        }
-                    } label: {
-                        Image(systemName: "arrow.down")
-                    }
-                    .buttonStyle(JBIconButtonStyle(size: 30))
-                    .jbFloating(radius: JB.rControl + 2)
-                    .padding(.bottom, 12)
-                    .transition(.opacity.combined(with: .offset(y: 4)))
-                    .help("Jump to latest")
-                }
-            }
-            .animation(JB.snap, value: nearBottom)
         }
     }
 }

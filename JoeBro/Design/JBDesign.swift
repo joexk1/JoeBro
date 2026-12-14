@@ -74,7 +74,7 @@ enum JBPalette: String, CaseIterable, Identifiable, Codable {
         case "forest": self = .moss
         case "sunset": self = .ember
         case "graphite", "monochrome": self = .mono
-        default: self = JBPalette(rawValue: name ?? "") ?? .ember
+        default: self = JBPalette(rawValue: name ?? "") ?? .mono
         }
     }
 
@@ -94,6 +94,23 @@ enum JBPalette: String, CaseIterable, Identifiable, Codable {
     }
 
     var accent: Color { Color(jbLight: hex.light, dark: hex.dark) }
+
+    /// Solid background per palette (light, dark). Mono keeps the neutral paper/ink ground.
+    var ground: (light: UInt32, dark: UInt32) {
+        switch self {
+        case .mono: return (0xF5F4F1, 0x0A0A0B)
+        case .ember: return (0xFBE6DA, 0x26110A)
+        case .phosphor: return (0xDDF2EB, 0x061D17)
+        case .cobalt: return (0xDFE7FC, 0x0A1330)
+        case .violet: return (0xE8E2FB, 0x150E30)
+        case .rose: return (0xFBE0E8, 0x290A15)
+        case .moss: return (0xE5EFD6, 0x111C07)
+        case .sand: return (0xF3E9D7, 0x221808)
+        case .auto:
+            let a = hex
+            return (JB.mixHex(0xF5F4F1, a.light, 0.16), JB.mixHex(0x0A0A0B, a.dark, 0.16))
+        }
+    }
 }
 
 /// What sits behind the panels.
@@ -174,12 +191,11 @@ final class JBAppearance: @unchecked Sendable {
 
     private init() {
         let d = UserDefaults.standard
-        palette = d.string(forKey: Keys.palette).flatMap(JBPalette.init(rawValue:))
-            ?? JBPalette(legacy: d.string(forKey: "bgPreset") ?? d.string(forKey: "wallpaperName"))
-        solidity = d.object(forKey: Keys.solidity) == nil ? 0.88 : d.double(forKey: Keys.solidity)
+        palette = d.string(forKey: Keys.palette).flatMap(JBPalette.init(rawValue:)) ?? .mono
+        solidity = d.object(forKey: Keys.solidity) == nil ? 1.0 : d.double(forKey: Keys.solidity)
         backdrop = d.string(forKey: Keys.backdrop).flatMap(JBBackdropKind.init(rawValue:)) ?? .palette
         sceneID = d.string(forKey: Keys.scene) ?? ""
-        autoHex = d.object(forKey: Keys.autoDark) == nil ? (0xD9501A, 0xFF6A2B)
+        autoHex = d.object(forKey: Keys.autoDark) == nil ? (0x151515, 0xEDEDEC)
             : (UInt32(d.integer(forKey: Keys.autoLight)), UInt32(d.integer(forKey: Keys.autoDark)))
     }
 
@@ -189,35 +205,62 @@ final class JBAppearance: @unchecked Sendable {
 /// Design tokens. Values are identical on macOS and iOS.
 enum JB {
     // Ground and surfaces
-    static let bg = Color(jbLight: 0xF5F4F1, dark: 0x0A0A0B)
-    static let surface = Color(jbLight: 0xFCFBF9, dark: 0x131314)
-    static let raised = Color(jbInkAlpha: 0.035, dark: 0.045)
-    static let hover = Color(jbInkAlpha: 0.06, dark: 0.07)
-    static let pressed = Color(jbInkAlpha: 0.09, dark: 0.10)
+    /// Picking a colour makes THAT solid colour the background (no tints). Everything else derives from it
+    /// for legibility: near-white ink on dark colours, near-black on light ones. Mono = neutral paper/ink.
+    private static var picked: UInt32? {
+        let p = JBAppearance.shared.palette
+        return p == .mono ? nil : p.hex.light
+    }
+    /// Text colour that reads on the picked ground.
+    private static var onGround: UInt32 {
+        guard let c = picked else { return 0 }
+        let r = Double((c >> 16) & 0xFF) / 255, g = Double((c >> 8) & 0xFF) / 255, b = Double(c & 0xFF) / 255
+        return (0.2126 * r + 0.7152 * g + 0.0722 * b) < 0.5 ? 0xFFFFFF : 0x111111
+    }
+    private static func onGround(_ a: Double) -> Color { Color(jbLight: onGround, dark: onGround).opacity(a) }
+
+    static var bg: Color { picked.map { Color(jbLight: $0, dark: $0) } ?? Color(jbLight: 0xF5F4F1, dark: 0x0A0A0B) }
+    static var surface: Color {
+        picked.map { Color(jbLight: mixHex($0, onGround, 0.07), dark: mixHex($0, onGround, 0.07)) } ?? Color(jbLight: 0xFCFBF9, dark: 0x131314)
+    }
+
+    static func mixHex(_ a: UInt32, _ b: UInt32, _ t: Double) -> UInt32 {
+        var out: UInt32 = 0
+        for sh in [16, 8, 0] as [UInt32] {
+            let x = Double((a >> sh) & 0xFF), y = Double((b >> sh) & 0xFF)
+            out |= UInt32((x + (y - x) * t).rounded()) << sh
+        }
+        return out
+    }
+    static var raised: Color { picked == nil ? Color(jbInkAlpha: 0.035, dark: 0.045) : onGround(0.06) }
+    static var hover: Color { picked == nil ? Color(jbInkAlpha: 0.06, dark: 0.07) : onGround(0.10) }
+    static var pressed: Color { picked == nil ? Color(jbInkAlpha: 0.09, dark: 0.10) : onGround(0.14) }
 
     // Lines (translucent: the same hairline on paper, photo or scene)
-    static let line = Color(jbInkAlpha: 0.08, dark: 0.075)
-    static let lineStrong = Color(jbInkAlpha: 0.15, dark: 0.13)
+    static var line: Color { picked == nil ? Color(jbInkAlpha: 0.08, dark: 0.075) : onGround(0.14) }
+    static var lineStrong: Color { picked == nil ? Color(jbInkAlpha: 0.15, dark: 0.13) : onGround(0.26) }
 
     // Ink
-    static let ink = Color(jbLight: 0x151515, dark: 0xEDEDEC)
-    static let ink2 = Color(jbLight: 0x66655F, dark: 0x9A9A9F)
-    static let ink3 = Color(jbLight: 0xA09E98, dark: 0x5E5E63)
+    static var ink: Color { picked == nil ? Color(jbLight: 0x151515, dark: 0xEDEDEC) : onGround(0.96) }
+    static var ink2: Color { picked == nil ? Color(jbLight: 0x66655F, dark: 0x9A9A9F) : onGround(0.72) }
+    static var ink3: Color { picked == nil ? Color(jbLight: 0xA09E98, dark: 0x5E5E63) : onGround(0.50) }
     /// Ink on the inverse ground (text on an ink-filled control).
-    static let inverse = Color(jbLight: 0xFCFBF9, dark: 0x0A0A0B)
+    static var inverse: Color { picked.map { Color(jbLight: $0, dark: $0) } ?? Color(jbLight: 0xFCFBF9, dark: 0x0A0A0B) }
     // Status
     /// "Alive / running": the accent, so nothing clashes with it. Mono keeps phosphor green.
     static var live: Color {
-        JBAppearance.shared.palette == .mono ? Color(jbLight: 0x0F8A69, dark: 0x5FD1B0) : JBAppearance.shared.palette.accent
+        picked == nil ? Color(jbLight: 0x0F8A69, dark: 0x5FD1B0) : ink
     }
     static let warn = Color(jbLight: 0xB97A06, dark: 0xF5B83D)
+    /// "Done": always green whatever the palette, so finished agents stand out in the sidebar.
+    static let done = Color(jbLight: 0x1E9E5A, dark: 0x3DDC84)
     static let danger = Color(jbLight: 0xD13A2C, dark: 0xFF5A4A)
 
     /// The chosen palette's accent. Reading it inside `body` tracks changes.
-    static var accent: Color { JBAppearance.shared.palette.accent }
+    static var accent: Color { picked == nil ? JBAppearance.shared.palette.accent : ink }
     /// Text/icon colour on an accent fill.
     static var onAccent: Color {
-        JBAppearance.shared.palette == .mono ? inverse : Color(jbLight: 0xFFFFFF, dark: 0x0A0A0B)
+        picked == nil ? (JBAppearance.shared.palette == .mono ? inverse : Color(jbLight: 0xFFFFFF, dark: 0x0A0A0B)) : inverse
     }
     static var accentSoft: Color { accent.opacity(0.14) }
 
@@ -227,9 +270,10 @@ enum JB {
     static var readFill: Color { panelFill }
 
     // Radii
-    static let rControl: CGFloat = 7
-    static let rCard: CGFloat = 10
-    static let rPanel: CGFloat = 14
+    // Terminal-clean: near-square corners, straight lines (kept just off 0 so edges don't look broken).
+    static let rControl: CGFloat = 3
+    static let rCard: CGFloat = 4
+    static let rPanel: CGFloat = 5
 
     // Spacing (4pt grid)
     static let s1: CGFloat = 4, s2: CGFloat = 8, s3: CGFloat = 12, s4: CGFloat = 16, s5: CGFloat = 24, s6: CGFloat = 32
@@ -323,8 +367,13 @@ enum JBFonts {
 
 extension Font {
     /// Geist at an explicit size. Scales with Dynamic Type relative to `style`.
+    /// Terminal-clean: one family everywhere, Geist Mono, a touch smaller since mono runs wider.
     static func jb(_ size: CGFloat, _ weight: Font.Weight = .regular, relativeTo style: Font.TextStyle = .body) -> Font {
-        .custom(JBFonts.sans(weight), size: size, relativeTo: style)
+        .custom(JBFonts.mono(weight), size: (size * 0.93).rounded(.toNearestOrEven), relativeTo: style)
+    }
+    /// Reading text (replies, documents): mono too, like a terminal, a little roomier.
+    static func jbProse(_ size: CGFloat, _ weight: Font.Weight = .regular, relativeTo style: Font.TextStyle = .body) -> Font {
+        .custom(JBFonts.mono(weight), size: (size * 0.9).rounded(.toNearestOrEven), relativeTo: style)
     }
     /// Geist Mono at an explicit size: labels, meta, numbers, code, ASCII.
     static func jbMono(_ size: CGFloat, _ weight: Font.Weight = .regular, relativeTo style: Font.TextStyle = .body) -> Font {
@@ -384,11 +433,25 @@ private struct JBSurfaceModifier: ViewModifier {
     }
 }
 
+private struct JBHeaderBar: ViewModifier {
+    @State private var look = JBAppearance.shared
+    func body(content: Content) -> some View {
+        // On the plain palette: a straight hairline under the bar, terminal-style. Over a photo: the chrome surface.
+        if look.backdrop == .palette {
+            content.overlay(alignment: .bottom) { Rectangle().fill(JB.line).frame(height: 1) }
+        } else { content.jbSurface(.chrome, radius: JB.rPanel) }
+    }
+}
+
 extension View {
     /// Flat panel: surface at the user's opacity, hairline border. No blur.
     func jbSurface(_ level: JBSurfaceLevel = .panel, radius: CGFloat? = JB.rPanel, stroke: Bool = true) -> some View {
         modifier(JBSurfaceModifier(level: level, radius: radius, stroke: stroke))
     }
+    /// Page header row (title + actions). On the plain palette it sits on the ground like a window title:
+    /// one surface fewer, so the page reads as one column instead of stacked boxes. Over a photo or scene
+    /// it keeps the chrome surface so it stays legible.
+    func jbHeaderBar() -> some View { modifier(JBHeaderBar()) }
     /// Card inside a panel.
     func jbCard(padding: CGFloat = 14) -> some View {
         self.padding(padding)
@@ -478,6 +541,25 @@ extension ButtonStyle where Self == JBButtonStyle {
 }
 
 /// Square icon button: hover fill on mac, press scale everywhere.
+#if os(macOS)
+/// A JBMenu label that matches JBIconButtonStyle (same size, hover fill, accent when active).
+struct JBIconLabel: View {
+    let system: String
+    var active = false
+    var size: CGFloat = 26
+    @State private var hovering = false
+    var body: some View {
+        Image(systemName: system)
+            .font(.system(size: size * 0.48, weight: .regular))
+            .foregroundStyle(active ? JB.accent : (hovering ? JB.ink : JB.ink2))
+            .frame(width: size, height: size)
+            .background(RoundedRectangle(cornerRadius: JB.rControl, style: .continuous).fill(hovering || active ? JB.hover : .clear))
+            .contentShape(Rectangle())
+            .onHover { h in withAnimation(JB.fade) { hovering = h } }
+    }
+}
+#endif
+
 struct JBIconButtonStyle: ButtonStyle {
     var size: CGFloat = 28
     var active = false
@@ -607,24 +689,16 @@ extension JBSectionHeader where Trailing == EmptyView {
     }
 }
 
-/// Status dot; `live` breathes.
+/// Status dot; `live` breathes (a Core Animation ring, so it costs the app nothing per frame).
 struct JBStatusDot: View {
     var color: Color = JB.live
     var live = false
     var size: CGFloat = 7
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var on = false
     var body: some View {
         Circle().fill(color).frame(width: size, height: size)
             .background {
-                if live && !reduceMotion {
-                    Circle().fill(color.opacity(0.35))
-                        .scaleEffect(on ? 2.4 : 1).opacity(on ? 0 : 1)
-                }
-            }
-            .onAppear {
-                guard live, !reduceMotion else { return }
-                withAnimation(.easeOut(duration: 1.6).repeatForever(autoreverses: false)) { on = true }
+                if live && !reduceMotion { JBPulseRing(color: color) }
             }
     }
 }
@@ -795,5 +869,58 @@ struct JBPaletteSwatch: View {
         .frame(width: size, height: size)
         .clipShape(Circle())
         .overlay(Circle().strokeBorder(JB.line, lineWidth: 1))
+    }
+}
+
+/// Chat scroll behaviour (T3 useTimelineFollow): the chat follows new output, staying pinned to the end
+/// as it grows. Only scrolling up yourself stops that and shows the jump arrow; tapping it (or reaching the
+/// bottom again) resumes following.
+struct JBJumpToBottom: ViewModifier {
+    @Binding var atEnd: Bool
+    let jump: () -> Void
+
+    private struct ScrollSpot: Equatable {
+        var top: CGFloat
+        var contentSize: CGSize
+        var viewportSize: CGSize
+        var atBottom: Bool
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .defaultScrollAnchor(atEnd ? .bottom : .top, for: .sizeChanges)
+            .onScrollGeometryChange(for: ScrollSpot.self) { g in
+                ScrollSpot(top: g.contentOffset.y, contentSize: g.contentSize, viewportSize: g.containerSize,
+                           atBottom: g.visibleRect.maxY >= g.contentSize.height - 80)
+            } action: { old, now in
+                if now.atBottom {
+                    if !atEnd { atEnd = true }
+                } else if now.top < old.top - 1 && now.contentSize == old.contentSize && now.viewportSize == old.viewportSize {
+                    if atEnd { atEnd = false }       // you scrolled up: stop following
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if !atEnd {
+                    Button {
+                        atEnd = true
+                        jump()
+                    } label: {
+                        Image(systemName: "arrow.down")
+                    }
+                    .buttonStyle(JBIconButtonStyle(size: 30))
+                    .jbFloating(radius: JB.rControl + 2)
+                    .accessibilityLabel("Jump to latest")
+                    .padding(.bottom, 12)
+                    .transition(.opacity.combined(with: .offset(y: 4)))
+                }
+            }
+            .animation(JB.snap, value: atEnd)
+    }
+}
+
+extension View {
+    func jbJumpToBottom(atEnd: Binding<Bool>, jump: @escaping () -> Void) -> some View {
+        modifier(JBJumpToBottom(atEnd: atEnd, jump: jump))
     }
 }

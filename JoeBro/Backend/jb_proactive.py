@@ -640,7 +640,8 @@ class ProactiveMixin:
             if self._in_quiet_hours(self.pref("heartbeat_quiet_hours") or "23:00-08:00", now):
                 return {"ok": True, "ran": False, "reason": "quiet hours"}
             last = float(self.pref("proactive_last_run") or 0)
-            if time.time() - last < 30 * 60:
+            pending = self._localinf_pending("proactive") if hasattr(self, "_localinf_pending") else 0
+            if (time.time() < pending if pending else time.time() - last < 30 * 60):
                 return {"ok": True, "ran": False, "reason": "not due"}
         self.set_pref("proactive_last_run", time.time())
         try:
@@ -651,7 +652,10 @@ class ProactiveMixin:
         readable = {k: v for k, v in records.items() if v["source"] != "calendar"}
         h = _digest(sorted((k, v.get("text")) for k, v in readable.items()))
         if not readable or (h == self.pref("proactive_last_digest") and not force):
+            if hasattr(self, "_localinf_clear"):
+                self._localinf_clear("proactive")
             return {"ok": True, "ran": True, "llm_calls": 0, "reason": "nothing new"}
+        previous = self.pref("proactive_last_digest")
         self.set_pref("proactive_last_digest", h)
         offset = now.strftime("%z")
         system = PROACTIVE_SYSTEM.replace("{offset}", offset[:3] + ":" + offset[3:] if offset else "+00:00")
@@ -659,6 +663,11 @@ class ProactiveMixin:
                 + "\n".join(json.dumps({k: v.get(k) for k in ("id", "source", "title", "text", "from", "date")}, ensure_ascii=False)
                             for v in list(records.values())[:80]))
         text = self.bg_complete(system, user, max_tokens=700)
+        if getattr(self, "_localinf_failed", False):
+            self.set_pref("proactive_last_digest", previous)
+            return self._localinf_retry("proactive")
+        if hasattr(self, "_localinf_clear"):
+            self._localinf_clear("proactive")
         m = re.search(r"\{.*\}", text or "", re.S)
         try:
             parsed = json.loads(m.group(0)) if m else None

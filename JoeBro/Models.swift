@@ -575,6 +575,21 @@ struct CodingModelOption: Decodable, Hashable, Identifiable {
     }
 }
 
+struct AgentContext: Decodable, Hashable { var used = 0; var window = 0 }
+struct UsageWindow: Decodable, Hashable {
+    var used: Double?
+    var resets: Double?
+    enum CodingKeys: String, CodingKey { case used, resets }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        used = try? c.decode(Double.self, forKey: .used)
+        resets = try? c.decode(Double.self, forKey: .resets)
+        // A window whose reset time has passed has rolled over: nothing used yet, next reset unknown.
+        if let r = resets, r < Date().timeIntervalSince1970 { used = 0; resets = nil }
+    }
+}
+struct PermissionMode: Decodable, Hashable, Identifiable { var id: String; var label: String }
+
 struct AgentRun: Decodable, Identifiable, Hashable {
     var id: String
     var kind: String
@@ -586,6 +601,27 @@ struct AgentRun: Decodable, Identifiable, Hashable {
     var host = ""               // coding: linked computer slug
     var cwd = ""                // coding: working folder
     var pid = 0                 // coding: local OS process id (when reported by backend)
+    var pinned = false          // coding: pinned to top of sidebar
+    var sidebarKept = false
+    var pinOrder = 0
+    var lastWork = 0.0
+
+    var unread = false          // coding: finished since last viewed
+    var providerSessionID = ""  // coding: real CLI session id for seamless resume
+    var claudeProfile = ""      // personal: which Claude account ("bear" → its own config dir)
+    var taskTitle = ""          // what the session is about (harness title, else the first thing asked)
+    var folder = ""
+    var terminal: [String: String] = [:]   // where a terminal session lives: kitty_window_id/kitty_listen_on, tmux_pane, term (TERM_PROGRAM)
+    var slashCommands: [String] = []
+    var context = AgentContext()            // coding: tokens in context / window size
+    var limits: [String: UsageWindow] = [:] // coding: plan windows ("five_hour", "seven_day")
+    var permission = ""                     // coding: the harness's own permission mode id
+    var effortOptions: [String]?
+    var effort = ""                         // coding: current reasoning effort as the harness reports it
+    var structured = false                  // coding: JoeBro runs it (stdin protocol), so it can be steered
+    var queued: [QueuedMessage] = []        // coding: messages the backend holds for the busy agent (T3 queue)
+    var messagesTotal = 0                   // coding: whole thread length when only its tail was fetched
+    var permissionModes: [PermissionMode] = []
     var progress: String
     var sessionID: String
     var model: String
@@ -602,22 +638,46 @@ struct AgentRun: Decodable, Identifiable, Hashable {
     var messages: [AgentMessage]?
     var prompt: AgentPrompt?    // coding: the question / menu on its screen while it waits on you
 
+    /// Cached transcripts and titles can be shown before the server confirms current activity.
+    var withoutLiveActivity: Self {
+        var snapshot = self
+        if live || status == "waiting" {
+            snapshot.live = false
+            snapshot.status = ""
+            snapshot.progress = ""
+        }
+        snapshot.prompt = nil
+        snapshot.queued = []
+        return snapshot
+    }
+
     enum CodingKeys: String, CodingKey {
-        case id, kind, title, status, live, open, source, host, cwd, pid, progress, model, error, result, messages, prompt
+        case id, kind, title, status, live, open, source, host, cwd, pid, pinned, unread, progress, model, error, result, messages, prompt
         case availableModels = "available_models"
+        case providerSessionID = "provider_session_id", claudeProfile = "claude_profile", terminal, taskTitle = "task_title", folder
+        case slashCommands = "slash_commands"
+        case context, limits, permission, effort, structured, queued
+        case messagesTotal = "messages_total"
+        case sidebarKept = "sidebar_kept", pinOrder = "pin_order", lastWork = "last_work"
+        case effortOptions = "effort_options"
+        case permissionModes = "permission_modes"
         case sessionID = "session_id", refID = "ref_id", parentID = "parent_id"
         case createdAt = "created_at", startedAt = "started_at", finishedAt = "finished_at"
         case resultChars = "result_chars", resultTruncated = "result_truncated"
     }
 
     init(id: String, kind: String, title: String, status: String, live: Bool, open: Bool = false,
-         source: String = "", host: String = "", cwd: String = "", pid: Int = 0, progress: String = "",
+         source: String = "", host: String = "", cwd: String = "", pid: Int = 0,
+         pinned: Bool = false, unread: Bool = false, providerSessionID: String = "",
+         slashCommands: [String] = [], progress: String = "",
          sessionID: String = "", model: String = "", availableModels: [CodingModelOption]? = nil,
          refID: String = "", parentID: String = "", createdAt: String = "", startedAt: String = "",
          finishedAt: String = "", error: String = "", result: String = "", resultChars: Int = 0,
          resultTruncated: Bool = false, messages: [AgentMessage]? = nil, prompt: AgentPrompt? = nil) {
         self.id = id; self.kind = kind; self.title = title; self.status = status; self.live = live
         self.open = open; self.source = source; self.host = host; self.cwd = cwd; self.pid = pid
+        self.pinned = pinned; self.unread = unread; self.providerSessionID = providerSessionID
+        self.slashCommands = slashCommands
         self.progress = progress; self.sessionID = sessionID; self.model = model
         self.availableModels = availableModels; self.refID = refID; self.parentID = parentID
         self.createdAt = createdAt; self.startedAt = startedAt; self.finishedAt = finishedAt
@@ -639,6 +699,26 @@ struct AgentRun: Decodable, Identifiable, Hashable {
         host = (try? c.decode(String.self, forKey: .host)) ?? ""
         cwd = (try? c.decode(String.self, forKey: .cwd)) ?? ""
         pid = (try? c.decode(Int.self, forKey: .pid)) ?? 0
+        pinned = (try? c.decode(Bool.self, forKey: .pinned)) ?? false
+        sidebarKept = (try? c.decode(Bool.self, forKey: .sidebarKept)) ?? false
+        pinOrder = (try? c.decode(Int.self, forKey: .pinOrder)) ?? 0
+        lastWork = (try? c.decode(Double.self, forKey: .lastWork)) ?? 0
+        effortOptions = try? c.decode([String].self, forKey: .effortOptions)
+        unread = (try? c.decode(Bool.self, forKey: .unread)) ?? false
+        providerSessionID = (try? c.decode(String.self, forKey: .providerSessionID)) ?? ""
+        claudeProfile = (try? c.decode(String.self, forKey: .claudeProfile)) ?? ""
+        terminal = (try? c.decode([String: String].self, forKey: .terminal)) ?? [:]
+        taskTitle = (try? c.decode(String.self, forKey: .taskTitle)) ?? ""
+        folder = (try? c.decode(String.self, forKey: .folder)) ?? ""
+        slashCommands = (try? c.decode([String].self, forKey: .slashCommands)) ?? []
+        context = (try? c.decode(AgentContext.self, forKey: .context)) ?? AgentContext()
+        limits = (try? c.decode([String: UsageWindow].self, forKey: .limits)) ?? [:]
+        permission = (try? c.decode(String.self, forKey: .permission)) ?? ""
+        effort = (try? c.decode(String.self, forKey: .effort)) ?? ""
+        structured = (try? c.decode(Bool.self, forKey: .structured)) ?? false
+        queued = (try? c.decode([QueuedMessage].self, forKey: .queued)) ?? []
+        messagesTotal = (try? c.decode(Int.self, forKey: .messagesTotal)) ?? 0
+        permissionModes = (try? c.decode([PermissionMode].self, forKey: .permissionModes)) ?? []
         progress = (try? c.decode(String.self, forKey: .progress)) ?? ""
         sessionID = (try? c.decode(String.self, forKey: .sessionID)) ?? ""
         model = (try? c.decode(String.self, forKey: .model)) ?? ""
@@ -697,9 +777,17 @@ struct AgentMessage: Decodable, Hashable, Identifiable {
     var role: String
     var content: String
     var createdAt: String
-    var id: String { role + createdAt + String(content.prefix(24)) }
+    var tool: ToolInfo? = nil
+    var images: [String]? = nil
+    var messageID: String? = nil
+    var id: String { messageID ?? (role + createdAt + String(content.prefix(24))) }
 
-    enum CodingKeys: String, CodingKey { case role, content, createdAt = "created_at" }
+    enum CodingKeys: String, CodingKey { case role, content, createdAt = "created_at", tool, images, messageID = "message_id" }
+}
+
+/// One tool call's details: command / file / pattern, an edit's old and new text, and its output.
+struct ToolInfo: Decodable, Hashable {
+    var cmd, path, pattern, url, query, desc, prompt, old, new, out: String?
 }
 
 struct AgentsEnvelope: Decodable {
@@ -1349,4 +1437,11 @@ struct EndpointModelInfo: Decodable, Identifiable {
         case id, display
         case isHidden = "is_hidden"
     }
+}
+
+/// A message the backend is holding for a busy coding agent; `id` is the message id the app sent it with.
+struct QueuedMessage: Codable, Hashable {
+    var id: String
+    var text: String
+    var images: Int
 }

@@ -95,9 +95,10 @@ struct MessageBubbleView: View, Equatable {
     }
 
     private var userBubble: some View {
-        HStack {
-            Spacer(minLength: 80)
-            VStack(alignment: .trailing, spacing: 4) {
+        // Terminal-style: your prompt is a full-width line with a › glyph and a rule, not a chat bubble.
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text("›").font(.jbMono(14, .semibold)).foregroundStyle(JB.ink3)
+            VStack(alignment: .leading, spacing: 6) {
                 if !message.attachments.isEmpty {
                     AttachmentChipsView(attachments: message.attachments)
                 }
@@ -105,14 +106,10 @@ struct MessageBubbleView: View, Equatable {
                     // No .textSelection here — it installs the system text menu
                     // (Look Up / Translate / …) over our Copy/Resend/Unsend menu.
                     Text(message.content)
-                        .font(.jb(14))
+                        .font(.jbProse(14))
                         .foregroundStyle(JB.ink)
                         .lineSpacing(3)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(RoundedRectangle(cornerRadius: JB.rCard, style: .continuous).fill(JB.panelFill)
-                            .overlay(RoundedRectangle(cornerRadius: JB.rCard, style: .continuous).fill(JB.raised)))
-                        .overlay(RoundedRectangle(cornerRadius: JB.rCard, style: .continuous).strokeBorder(JB.line, lineWidth: 1))
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .jbContextMenu {
                             Button {
                                 NSPasteboard.general.clearContents()
@@ -146,6 +143,9 @@ struct MessageBubbleView: View, Equatable {
                 }
             }
         }
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .background(Rectangle().fill(JB.raised))
+        .overlay(alignment: .leading) { Rectangle().fill(JB.ink3).frame(width: 2) }
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
     }

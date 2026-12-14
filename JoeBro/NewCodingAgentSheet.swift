@@ -7,6 +7,8 @@ import SwiftUI
 struct NewCodingAgentSheet: View {
     var initialRepo: String = ""
     var initialPrompt: String = ""
+    /// T3 context handoff: same workspace and host as this agent, another harness, a new sidebar tab.
+    var handoverFrom: AgentRun? = nil
     var onStarted: (String?) -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -14,6 +16,7 @@ struct NewCodingAgentSheet: View {
 
     private struct Session: Identifiable, Hashable {
         let id: String, repo: String, host: String, agent: String, summary: String, branch: String, at: String, resumeID: String
+        let claudeProfile: String
     }
 
     private struct HarnessInfo: Identifiable, Hashable {
@@ -51,17 +54,40 @@ struct NewCodingAgentSheet: View {
     @State private var model = ""
     @State private var customModelOpen = false
     @State private var customModelText = ""
-    @State private var permission = "edits"
+    @State private var permission = ""          // harness-native mode id ("" = harness default)
+    @State private var permModes: [String: [PermissionMode]] = NewCodingAgentSheet.fallbackModes
+    static let fallbackModes: [String: [PermissionMode]] = [
+        "claude": [.init(id: "default", label: "Ask"), .init(id: "acceptEdits", label: "Accept edits"),
+                   .init(id: "plan", label: "Plan"), .init(id: "bypassPermissions", label: "Bypass permissions")],
+        "codex": [.init(id: "read-only", label: "Read only"), .init(id: "auto", label: "Auto"), .init(id: "full-access", label: "Full access")],
+        "agy": [.init(id: "default", label: "Default"), .init(id: "accept-edits", label: "Accept edits")],
+        "opencode": [.init(id: "ask", label: "Ask"), .init(id: "allow", label: "Allow all")],
+    ]
+    private var modesForAgent: [PermissionMode] { permModes[agent] ?? [] }
+    /// Selected mode, else the harness's second-mildest (accept edits / auto) like the old default.
+    private var effectivePermission: String {
+        if modesForAgent.contains(where: { $0.id == permission }) { return permission }
+        return modesForAgent.count > 1 ? modesForAgent[1].id : (modesForAgent.first?.id ?? "edits")
+    }
     @State private var worktree = false
     @State private var prompt = ""
+    #if PERSONAL
+    @AppStorage("joebroClaudeProfile") private var claudeProfile = "joe"
+    @State private var claudeProfileHosts: Set<String> = []
+    #endif
     @State private var selectedResume: Session?
     @State private var resumeQuery = ""
 
     @State private var busy = false
     @State private var loading = true
     @State private var error: String?
+#if PERSONAL
 
     private static let piNextcloudRoot = "/mnt/nextcloud/data/joe/files"
+#else
+
+    private static let piNextcloudRoot = ""
+#endif
 
     private var isLocalMac: Bool {
         let h = host.lowercased()
@@ -128,13 +154,30 @@ struct NewCodingAgentSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: JB.s4) {
             headerBar
+            if let src = handoverFrom {
+                handoverSource(src)
+                harnessBar
+                #if PERSONAL
+                if canChooseClaudeProfile(for: nil) { claudeProfilePicker(for: nil) }
+                #endif
+                composerCard
+            } else {
             if hosts.count > 1 || Flavor.isPersonal { hostPickerBar }
             if mode == .fresh {
                 harnessBar
+                #if PERSONAL
+                if canChooseClaudeProfile(for: nil) { claudeProfilePicker(for: nil) }
+                #endif
                 folderSection
                 composerCard
             } else {
                 resumeSection
+                #if PERSONAL
+                if let selectedResume, canChooseClaudeProfile(for: selectedResume) {
+                    claudeProfilePicker(for: selectedResume)
+                }
+                #endif
+            }
             }
             if let error {
                 HStack(spacing: 6) {
@@ -149,6 +192,7 @@ struct NewCodingAgentSheet: View {
         .frame(width: 600)
         .task { await load() }
         .onChange(of: host) { _, _ in
+            guard handoverFrom == nil else { return }
             showBrowser = false
             browseEntries = []
             query = ""
@@ -161,15 +205,6 @@ struct NewCodingAgentSheet: View {
             }
         }
         .onChange(of: agent) { _, _ in model = "" }
-        .alert("Custom model", isPresented: $customModelOpen) {
-            TextField("Model slug (e.g. opus, provider/model)", text: $customModelText)
-            Button("Use") {
-                model = customModelText.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Leave empty to use the harness's default model.")
-        }
     }
 
     // MARK: - Header
@@ -178,18 +213,48 @@ struct NewCodingAgentSheet: View {
         HStack(spacing: 12) {
             HStack(spacing: 8) {
                 JBIcon(.coding, size: 15).foregroundStyle(JB.accent)
-                Text("Coding Agent").font(.jb(17, .semibold)).tracking(-0.2)
+                Text(handoverFrom == nil ? "Coding Agent" : "Hand over").font(.jb(17, .semibold)).tracking(-0.2)
             }
             Spacer()
-            Picker("", selection: $mode) {
+            if handoverFrom == nil {
+            HStack(spacing: 2) {
                 ForEach(Mode.allCases, id: \.self) { m in
-                    Text(m.rawValue).tag(m)
+                    Button { mode = m } label: {
+                        Text(m.rawValue).font(.jb(12, mode == m ? .semibold : .medium))
+                            .foregroundStyle(mode == m ? JB.ink : JB.ink3)
+                            .padding(.horizontal, 12).frame(height: 26)
+                            .background(RoundedRectangle(cornerRadius: JB.rControl, style: .continuous)
+                                .fill(mode == m ? JB.raised : .clear))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 170)
+            .padding(2)
+            .background(RoundedRectangle(cornerRadius: JB.rControl + 2, style: .continuous).fill(JB.surface))
+            }
         }
+    }
+
+    /// The agent being handed over from: its harness, why it stopped, and the workspace the new one opens in.
+    private func handoverSource(_ src: AgentRun) -> some View {
+        let stopped = (src.messages ?? []).last(where: { $0.role == "notice" })?.content ?? ""
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                ProviderLogoView(model: src.harness.isEmpty ? "claude" : src.harness, size: 13)
+                Text(src.title).font(.jb(13, .semibold)).foregroundStyle(JB.ink).lineLimit(1)
+                Spacer()
+                Text((src.cwd as NSString).abbreviatingWithTildeInPath)
+                    .font(.jbMono(11)).foregroundStyle(JB.ink3).lineLimit(1).truncationMode(.middle)
+            }
+            if !stopped.isEmpty {
+                Text(stopped).font(.jb(12)).foregroundStyle(JB.warn).lineLimit(2)
+            }
+            Text("Its conversation goes across as context. The new agent opens in the same workspace, in a new tab.")
+                .font(.jb(12)).foregroundStyle(JB.ink2)
+        }
+        .padding(12)
+        .jbSurface(.raised, radius: JB.rControl)
     }
 
     // MARK: - Host Picker (This Mac / Pi in Personal, or linked hosts)
@@ -477,40 +542,30 @@ struct NewCodingAgentSheet: View {
                     .background(RoundedRectangle(cornerRadius: JB.rControl, style: .continuous).fill(JB.surface))
                     .overlay(RoundedRectangle(cornerRadius: JB.rControl, style: .continuous).strokeBorder(JB.line, lineWidth: 1))
                 }
+                .overlay(alignment: .leading) {
+                    if customModelOpen {
+                        InlineModelField(text: $customModelText, placeholder: "model id") { m in
+                            customModelOpen = false
+                            if let m { model = m }
+                        }
+                    }
+                }
 
                 // Permission mode pill
                 JBMenu {
-                    permOption("ask", title: "Ask first", icon: "hand.raised")
-                    permOption("edits", title: "Accept edits", icon: "pencil")
-                    permOption("full", title: "Full access", icon: "bolt.shield")
+                    ForEach(modesForAgent) { m in permOption(m.id, title: m.label, icon: "lock.shield") }
                 } label: {
+                    let isFull = ["bypassPermissions", "full-access", "allow"].contains(effectivePermission)
                     HStack(spacing: 5) {
-                        Image(systemName: permIcon(permission)).font(.jb(10.5))
-                            .foregroundStyle(permission == "full" ? JB.warn : JB.ink2)
-                        Text(permLabel(permission)).font(.jb(11.5, .medium)).foregroundStyle(JB.ink2)
+                        Image(systemName: "lock.shield").font(.jb(10.5))
+                            .foregroundStyle(isFull ? JB.warn : JB.ink2)
+                        Text(modesForAgent.first { $0.id == effectivePermission }?.label ?? "Permissions")
+                            .font(.jb(11.5, .medium)).foregroundStyle(JB.ink2)
                         Image(systemName: "chevron.down").font(.jb(8, .semibold)).foregroundStyle(JB.ink3)
                     }
                     .padding(.horizontal, 8).frame(height: 26)
                     .background(RoundedRectangle(cornerRadius: JB.rControl, style: .continuous).fill(JB.surface))
                     .overlay(RoundedRectangle(cornerRadius: JB.rControl, style: .continuous).strokeBorder(JB.line, lineWidth: 1))
-                }
-
-                // Git worktree isolation toggle (T3 style)
-                if isLocalMac {
-                    Button { worktree.toggle() } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "arrow.triangle.branch").font(.jb(10.5))
-                            Text("Worktree").font(.jb(11.5, .medium))
-                        }
-                        .padding(.horizontal, 8).frame(height: 26)
-                        .foregroundStyle(worktree ? JB.accent : JB.ink2)
-                        .background(RoundedRectangle(cornerRadius: JB.rControl, style: .continuous)
-                            .fill(worktree ? JB.accent.opacity(0.14) : JB.surface))
-                        .overlay(RoundedRectangle(cornerRadius: JB.rControl, style: .continuous)
-                            .strokeBorder(worktree ? JB.accent.opacity(0.45) : JB.line, lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                    .help("Create an isolated git worktree and branch for this session")
                 }
 
                 Spacer()
@@ -526,7 +581,7 @@ struct NewCodingAgentSheet: View {
             HStack {
                 Label(title, systemImage: icon)
                 Spacer(minLength: 16)
-                if permission == id { Image(systemName: "checkmark").font(.jb(11, .semibold)).foregroundStyle(JB.accent) }
+                if effectivePermission == id { Image(systemName: "checkmark").font(.jb(11, .semibold)).foregroundStyle(JB.accent) }
             }
         }
     }
@@ -560,7 +615,7 @@ struct NewCodingAgentSheet: View {
                                 ProviderLogoView(model: s.agent.isEmpty ? "claude" : s.agent, size: 14)
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
-                                        Text((s.repo as NSString).lastPathComponent.isEmpty ? "Session" : (s.repo as NSString).lastPathComponent)
+                                        Text(s.repo.isEmpty ? "Session" : (s.repo as NSString).abbreviatingWithTildeInPath)
                                             .font(.jb(12.5, .semibold)).foregroundStyle(JB.ink).lineLimit(1)
                                         if !s.branch.isEmpty {
                                             Text(s.branch).font(.jbMono(10)).foregroundStyle(JB.ink3)
@@ -609,12 +664,15 @@ struct NewCodingAgentSheet: View {
             if busy {
                 JBSpinner()
                 Text(mode == .resume ? "Resuming…" : "Starting…").font(.jb(12)).foregroundStyle(JB.ink2)
-            } else if mode == .fresh && isLocalMac {
-                Text("Starts directly in a managed PTY terminal").font(.jb(11)).foregroundStyle(JB.ink3)
             }
             Spacer()
             Button("Cancel") { dismiss() }.buttonStyle(.jbGhost).keyboardShortcut(.cancelAction)
-            if mode == .fresh {
+            if handoverFrom != nil {
+                Button("Hand over") { Task { await handover() } }
+                    .buttonStyle(.jbPrimary)
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(busy)
+            } else if mode == .fresh {
                 Button("Start") { Task { await start(resume: nil) } }
                     .buttonStyle(.jbPrimary)
                     .keyboardShortcut(.return, modifiers: .command)
@@ -678,15 +736,21 @@ struct NewCodingAgentSheet: View {
         defer { loading = false }
         if !initialRepo.isEmpty && repo.isEmpty { repo = initialRepo }
         if !initialPrompt.isEmpty && prompt.isEmpty { prompt = initialPrompt }
+        if let src = handoverFrom {      // same host and workspace; default to a different harness
+            host = src.host
+            repo = src.cwd
+        }
 
         async let capsReq: JSONValue? = try? APIClient.shared.getJSON("api/coding-agents/capabilities")
         async let memReq: JSONValue? = try? APIClient.shared.getJSON("api/shared-memory/sessions", query: ["limit": "50"])
-        async let agentsReq: JSONValue? = try? APIClient.shared.getJSON("api/agents", query: ["include": "coding", "kind": "coding"])
 
-        let (caps, mem, ag) = await (capsReq, memReq, agentsReq)
+        let (caps, mem) = await (capsReq, memReq)
 
         if let caps {
             localHost = caps["local_host"]?.stringValue ?? ""
+            #if PERSONAL
+            claudeProfileHosts = Set((caps["claude_profile_hosts"]?.arrayValue ?? []).compactMap(\.stringValue))
+            #endif
             if let hs = caps["harnesses"]?.arrayValue, !hs.isEmpty {
                 harnesses = hs.compactMap { h in
                     guard let id = h["id"]?.stringValue else { return nil }
@@ -702,6 +766,15 @@ struct NewCodingAgentSheet: View {
                     }
                 }
                 serverModels = parsed
+            }
+            if case .object(let pm) = caps["permission_modes"] {
+                for (k, v) in pm {
+                    let list = (v.arrayValue ?? []).compactMap { m -> PermissionMode? in
+                        guard let id = m["id"]?.stringValue else { return nil }
+                        return PermissionMode(id: id, label: m["label"]?.stringValue ?? id)
+                    }
+                    if !list.isEmpty { permModes[k] = list }
+                }
             }
             if let hs = caps["hosts"]?.arrayValue {
                 hosts = hs.compactMap { h -> NightHost? in
@@ -728,6 +801,10 @@ struct NewCodingAgentSheet: View {
         if let firstInstalled = harnesses.first(where: \.installed), harnesses.first(where: { $0.id == agent })?.installed == false {
             agent = firstInstalled.id
         }
+        if let src = handoverFrom, agent == src.harness,
+           let other = harnesses.first(where: { $0.installed && $0.id != src.harness }) {
+            agent = other.id
+        }
 
         var list: [Session] = []
         if let mem {
@@ -735,20 +812,8 @@ struct NewCodingAgentSheet: View {
                 Session(id: s["id"]?.stringValue ?? UUID().uuidString, repo: s["repo"]?.stringValue ?? "",
                         host: s["host"]?.stringValue ?? "", agent: s["agent"]?.stringValue ?? "",
                         summary: s["summary"]?.stringValue ?? "", branch: s["branch"]?.stringValue ?? "",
-                        at: s["at"]?.stringValue ?? "", resumeID: s["resume_id"]?.stringValue ?? "")
-            }
-        }
-        // Hook-fed coding sessions are resumable too (use agent `id` so we don't drop them when `session_id` is empty).
-        if let ag {
-            let knownIDs = Set(list.compactMap { $0.resumeID.isEmpty ? nil : $0.resumeID })
-            for a in ag["agents"]?.arrayValue ?? [] {
-                guard let id = a["id"]?.stringValue, let cwd = a["cwd"]?.stringValue, !cwd.isEmpty,
-                      (a["parent_id"]?.stringValue ?? "").isEmpty else { continue }
-                let nativeSID = id.split(separator: ":", maxSplits: 3).last.map(String.init) ?? id
-                if knownIDs.contains(nativeSID) || knownIDs.contains(id) { continue }
-                list.append(Session(id: id, repo: cwd, host: a["host"]?.stringValue ?? "", agent: a["source"]?.stringValue ?? "claude",
-                                    summary: a["title"]?.stringValue ?? "", branch: "",
-                                    at: a["started_at"]?.stringValue ?? a["created_at"]?.stringValue ?? "", resumeID: id))
+                        at: s["at"]?.stringValue ?? "", resumeID: s["resume_id"]?.stringValue ?? "",
+                        claudeProfile: s["claude_profile"]?.stringValue ?? "")
             }
         }
         list.sort { $0.at > $1.at }
@@ -768,6 +833,54 @@ struct NewCodingAgentSheet: View {
         }
     }
 
+    #if PERSONAL
+    private func canChooseClaudeProfile(for session: Session?) -> Bool {
+        guard (session?.agent ?? agent) == "claude" else { return false }
+        let selected = (session?.host.isEmpty == false ? session!.host : host).lowercased()
+        if claudeProfileHosts.contains(selected) { return true }
+        return isLocalMac && claudeProfileHosts.contains("mac") && (session == nil || selected.isEmpty || selected.contains("mac"))
+    }
+
+    private func claudeProfilePicker(for session: Session?) -> some View {
+        let saved = session?.claudeProfile ?? ""
+        return HStack {
+            Text("Claude account").font(.jb(12, .medium)).foregroundStyle(JB.ink)
+            Spacer()
+            if !saved.isEmpty {
+                Text(saved.capitalized).font(.jb(12)).foregroundStyle(JB.ink2)
+            } else {
+                JBSegmented($claudeProfile, [("joe", "Joe"), ("bear", "Bear")])
+                    .frame(width: 132)
+            }
+        }
+    }
+    #endif
+
+    private func handover() async {
+        guard let src = handoverFrom else { return }
+        busy = true; error = nil
+        defer { busy = false }
+        var body: [String: Any] = ["from": src.id, "agent": agent, "permission": effectivePermission]
+        if !model.isEmpty { body["model"] = model }
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { body["prompt"] = trimmed }
+        #if PERSONAL
+        if canChooseClaudeProfile(for: nil) { body["claude_profile"] = claudeProfile }
+        #endif
+        do {
+            let r = try await APIClient.shared.sendJSON("api/coding-agents/handover", body: body)
+            if (r["ok"] as? Bool) == false {
+                error = r["detail"] as? String ?? "Couldn't hand over"
+                return
+            }
+            onStarted(r["agent_id"] as? String)
+            dismiss()
+            Task { await AgentNav.shared.refresh() }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
     private func start(resume: Session?) async {
         busy = true; error = nil
         defer { busy = false }
@@ -781,58 +894,24 @@ struct NewCodingAgentSheet: View {
             || targetHost == "this-mac" || targetHost == "local"
             || (Flavor.isPersonal && !Flavor.deviceName.isEmpty && targetHost == Flavor.deviceName.lowercased())
 
-        // Personal builds talking to a remote Pi backend: spawn local Mac sessions directly in a native PTY
-        // on THIS Mac (zero round-trip, full agy/claude/codex/opencode support), and register with the backend.
-        if Flavor.isPersonal && targetIsLocalMac {
-            do {
-                let hostSlug = (targetHost.isEmpty || targetHost == "this-mac" || targetHost == "local" || targetHost == Flavor.deviceName.lowercased())
-                    ? "mac"
-                    : targetHost
-                let sess = try LocalPtyManager.shared.spawn(
-                    harness: useAgent,
-                    cwd: useRepo,
-                    prompt: trimmedPrompt,
-                    model: resume == nil ? model : "",
-                    permission: permission,
-                    resumeID: resume?.resumeID ?? "",
-                    worktree: worktree && resume == nil,
-                    hostSlug: hostSlug
-                )
-                // Notify the backend immediately so the new session appears in Mac sidebar & iOS right away.
-                let resp = try? await APIClient.shared.sendJSON("api/coding-agents/event", body: [
-                    "source": useAgent,
-                    "host": hostSlug,
-                    "session_id": sess.ptyID,
-                    "event": trimmedPrompt.isEmpty ? "start" : "prompt",
-                    "text": trimmedPrompt,
-                    "cwd": sess.cwd,
-                    "model": model,
-                    "pid": Int(sess.pid),
-                    "pty_id": sess.ptyID,
-                    "term": "joebro-pty",
-                ])
-                let canonicalID = (resp?["id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? sess.agentID
-                LocalPtyManager.shared.linkAgentID(ptyID: sess.ptyID, agentID: canonicalID)
-                await AgentNav.shared.refresh()
-                onStarted(canonicalID)
-                dismiss()
-                return
-            } catch {
-                self.error = error.localizedDescription
-                return
-            }
-        }
-
         var body: [String: Any] = [
             "repo": useRepo,
-            "host": useHost,
+            // Personal: the Pi drives this Mac as "mac" over SSH. Prod: the backend IS this Mac, so send its
+            // own slug ("" when unknown → backend defaults to itself), never "mac".
+            "host": targetIsLocalMac ? (Flavor.isPersonal ? "mac" : localHost) : useHost,
             "agent": useAgent,
-            "permission": permission,
         ]
+        #if PERSONAL
+        if canChooseClaudeProfile(for: resume) {
+            let saved = resume?.claudeProfile ?? ""
+            body["claude_profile"] = saved.isEmpty ? claudeProfile : saved
+        }
+        #endif
+        if resume == nil { body["permission"] = effectivePermission }
         if !model.isEmpty && resume == nil { body["model"] = model }
         if worktree && resume == nil && isLocalMac { body["worktree"] = true }
         if !trimmedPrompt.isEmpty { body["prompt"] = trimmedPrompt }
-        body["resume"] = resume?.resumeID ?? false
+        body["resume"] = resume?.id ?? false
 
         do {
             let r = try await APIClient.shared.sendJSON("api/coding-agents/start", body: body)
@@ -841,9 +920,9 @@ struct NewCodingAgentSheet: View {
                 return
             }
             let startedID = r["agent_id"] as? String
-            await AgentNav.shared.refresh()
             onStarted(startedID)
             dismiss()
+            Task { await AgentNav.shared.refresh() }
         } catch {
             self.error = error.localizedDescription
         }

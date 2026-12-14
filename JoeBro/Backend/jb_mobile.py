@@ -26,8 +26,7 @@ from jb_core import data_dir
 LAN_PORT = 8766
 TAILSCALE_BIN = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 BIND_MODES = ("tailscale", "lan", "all")
-SECRET_PREF_KEYS = {"bot_token", "caldav_password", "calendar_connection", "bot_allowed_ids",
-                    "bot_enabled", "bot_push_chat_id"}
+SECRET_PREF_KEYS = {"caldav_password", "calendar_connection"}
 SECRET_PREF_PREFIXES = ("apns_", "mobile_", "advisor_", "macos_")
 _TS_CACHE = {"at": 0.0, "val": (None, None)}
 

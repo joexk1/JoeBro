@@ -142,10 +142,6 @@ class AutonomyMixin:
                 result[key].update(deepcopy(saved[key]))
         return result
 
-    def autonomy_facts(self):
-        return "\n".join(
-            f"{cfg['title']}: {cfg.get('latest', {}).get('body') or cfg.get('last_status', 'not run')}"
-            for cfg in self.autonomy_config().values() if cfg["enabled"])
 
     def _autonomy_save(self, config):
         self.set_pref(PREF, config)

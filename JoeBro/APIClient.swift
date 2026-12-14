@@ -163,7 +163,12 @@ final class APIClient {
     /// Manual compaction — the server summarizes older messages into one
     /// compacted history entry, keeping a recent tail verbatim.
     func compactSession(_ id: String) async throws -> [String: Any] {
-        try await sendJSON("api/session/\(id)/compact")
+        // The shared phone thread is server-managed: it has its own routes.
+        try await sendJSON(id == personalSessionID ? "api/joebro/compact" : "api/session/\(id)/compact")
+    }
+
+    func clearPersonalAgent() async throws -> [String: Any] {
+        try await sendJSON("api/joebro/clear")
     }
 
     func deleteDocument(id: String) async {
@@ -290,6 +295,18 @@ final class APIClient {
         _ = try? await sendJSON("api/prefs/\(key)", method: "PUT", body: ["value": value ?? NSNull()])
     }
 
+    func liveStream(_ path: String, body: [String: Any]) throws -> (URLRequest, URLSession) {
+        var req = request(path, method: "POST")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return (req, streamSession)
+    }
+
+    func liveReset() async {
+        _ = try? await sendJSON("api/live/reset", method: "POST", body: [:])
+    }
+
     // MARK: Memory edit
 
     func updateMemory(id: String, text: String, category: String) async throws {
@@ -399,31 +416,6 @@ final class APIClient {
         return r.tasks
     }
 
-    func createTask(name: String, prompt: String, schedule: String, time: String, permissionMode: String = "sandbox", repeatDay: Int = 0, personal: Bool = false, coding: [String: Any] = [:]) async throws {
-        var body: [String: Any] = [
-            "name": name,
-            "prompt": prompt,
-            "task_type": "llm",
-            "schedule": schedule,
-            "scheduled_time": time,
-            "permission_mode": permissionMode,
-            "repeat_day": repeatDay,
-            "trigger_type": "schedule",
-            "output_target": "session",
-        ]
-        if personal { body["scope"] = "personal" }
-        try await sendJSON("api/tasks", body: body.merging(coding) { $1 })
-    }
-
-    func updateTask(id: String, name: String, prompt: String, schedule: String, time: String, permissionMode: String = "sandbox", repeatDay: Int = 0, coding: [String: Any] = [:]) async throws {
-        try await sendJSON("api/tasks/\(id)", method: "PUT", body: [
-            "name": name, "prompt": prompt,
-            "schedule": schedule, "scheduled_time": time,
-            "permission_mode": permissionMode,
-            "repeat_day": repeatDay,
-        ].merging(coding) { $1 })
-    }
-
     func taskAction(_ id: String, _ action: String) async {
         // action: pause | resume
         _ = try? await sendJSON("api/tasks/\(id)/\(action)")
@@ -491,17 +483,6 @@ final class APIClient {
     }
 
     // MARK: Calendar quick-add (natural language)
-
-    func quickParseEvent(text: String) async throws -> JSONValue {
-        var req = request("api/calendar/quick-parse", method: "POST")
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: [
-            "text": text, "tz": TimeZone.current.identifier,
-        ])
-        let (data, resp) = try await session.data(for: req)
-        try check(data, resp)
-        return try JSONDecoder().decode(JSONValue.self, from: data)
-    }
 
     // MARK: Deep research
 
@@ -573,10 +554,6 @@ final class APIClient {
         try await getJSON("api/research/detail/\(id)")
     }
 
-    func researchDelete(id: String) async {
-        _ = try? await sendJSON("api/research/\(id)", method: "DELETE")
-    }
-
     func archiveSession(_ id: String) async throws {
         let (data, resp) = try await session.data(for: request("api/session/\(id)/archive", method: "POST"))
         try check(data, resp)
@@ -585,7 +562,16 @@ final class APIClient {
     func history(_ id: String) async throws -> HistoryResponse {
         let (data, resp) = try await session.data(for: request("api/history/\(id)"))
         try check(data, resp)
-        return try JSONDecoder().decode(HistoryResponse.self, from: data)
+        let h = try JSONDecoder().decode(HistoryResponse.self, from: data)
+        if id == personalSessionID { try? data.write(to: Self.personalCacheURL, options: .atomic) }   // frame-0 on next launch
+        return h
+    }
+
+    /// Last Personal Agent transcript, painted on the first frame at launch before the network answers.
+    static let personalCacheURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("joebro-personal-history.json")
+    static func cachedPersonalHistory() -> HistoryResponse? {
+        (try? Data(contentsOf: personalCacheURL)).flatMap { try? JSONDecoder().decode(HistoryResponse.self, from: $0) }
     }
 
     /// Cheap freshness probe — the id of the latest message in a session. The
@@ -672,6 +658,11 @@ final class APIClient {
             fields[agentMode ? "allow_web_search" : "use_web"] = "true"
         }
         if let thinking, !thinking { fields["thinking"] = "false" }
+        if sessionID == personalSessionID {
+            // Same turn the phone sends for JoeBro: orchestrator over all agents, model from Settings.
+            fields["mode"] = "agent"; fields["orchestrator"] = "true"; fields["ask_permission"] = "true"
+            fields["model"] = nil; fields["endpoint_id"] = nil; fields["endpoint_url"] = nil
+        }
         if !attachmentIDs.isEmpty,
            let json = try? JSONSerialization.data(withJSONObject: attachmentIDs),
            let s = String(data: json, encoding: .utf8) {
@@ -886,13 +877,58 @@ final class APIClient {
         var q: [String: String] = ["include": "coding"]
         if !kind.isEmpty { q["kind"] = kind }
         if !status.isEmpty { q["status"] = status }
-        return try await getJSON("api/agents", query: q)
+        var comps = URLComponents(url: baseURL.appendingPathComponent("api/agents"), resolvingAgainstBaseURL: false)!
+        comps.queryItems = q.map { URLQueryItem(name: $0.key, value: $0.value) }
+        var req = URLRequest(url: comps.url!)
+        BackendToken.authorize(&req)
+        let (data, resp) = try await session.data(for: req)
+        try check(data, resp)
+        let env = try JSONDecoder().decode(AgentsEnvelope.self, from: data)
+        if kind == "coding" { try? data.write(to: Self.agentsCacheURL, options: .atomic) }   // frame-0 sidebar on next launch
+        return env
+    }
+
+    /// Last coding-agent list, so the sidebar paints instantly at launch before the network answers.
+    static let agentsCacheURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("joebro-agents.json")
+    static func cachedAgents() -> AgentsEnvelope? {
+        (try? Data(contentsOf: agentsCacheURL)).flatMap { try? JSONDecoder().decode(AgentsEnvelope.self, from: $0) }
     }
 
     /// One run with its FULL result text and its chat transcript.
-    func agentDetail(id: String) async throws -> AgentRun {
-        let env: AgentDetailEnvelope = try await getJSON("api/agents/\(id)")
-        return env.agent
+    /// `tail`: only the latest messages (T3 pages threads; polling a long one in full was ~750 KB a tick).
+    func agentDetail(id: String, tail: Int = 0) async throws -> AgentRun {
+        var url = baseURL.appendingPathComponent("api/agents/\(id)")
+        if tail > 0 { url.append(queryItems: [URLQueryItem(name: "tail", value: String(tail))]) }
+        var req = URLRequest(url: url)
+        BackendToken.authorize(&req)
+        let (data, resp) = try await session.data(for: req)
+        try check(data, resp)
+        let run = try JSONDecoder().decode(AgentDetailEnvelope.self, from: data).agent
+        await MainActor.run { Self.cacheDetail(id, run) }
+        try? data.write(to: Self.detailCacheURL(id), options: .atomic)
+        return run
+    }
+
+    /// Last full detail of each agent (memory, then disk): an opened agent paints in frame 0.
+    @MainActor private static var detailMemo: [String: AgentRun] = [:]
+    @MainActor private static var recentIDs: [String] = []
+    @MainActor static func cacheDetail(_ id: String, _ value: AgentRun) {
+        recentIDs.removeAll { $0 == id }
+        recentIDs.append(id)
+        detailMemo[id] = value
+        if recentIDs.count > 8 { detailMemo.removeValue(forKey: recentIDs.removeFirst()) }
+    }
+    static func detailCacheURL(_ id: String) -> URL {
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("joebro-agent-detail")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent(id.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_") + ".json")
+    }
+    @MainActor static func cachedDetail(_ id: String) -> AgentRun? {
+        if let r = detailMemo[id] { return r }
+        let r = (try? Data(contentsOf: detailCacheURL(id))).flatMap { try? JSONDecoder().decode(AgentDetailEnvelope.self, from: $0).agent }
+        if let r { cacheDetail(id, r) }
+        return r
     }
 
     /// Ask a run to stop. The reply's `detail` says what that actually does for
@@ -910,20 +946,6 @@ final class APIClient {
     }
 
     // MARK: Plugins (joebro.plugin/1)
-
-    /// Call one of a plugin's own tools (used by its panel's joebro.call bridge).
-    func callPlugin(slug: String, tool: String, arguments: [String: Any]) async throws -> [String: Any] {
-        try await sendJSON("api/plugins/\(slug)/call", body: ["tool": tool, "arguments": arguments])
-    }
-
-    /// Raw bytes of a plugin panel file (authenticated), with its MIME type.
-    func pluginUIFile(slug: String, path: String) async throws -> (Data, String) {
-        var req = request("api/plugins/\(slug)/ui/\(path)")
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        let (data, resp) = try await session.data(for: req)
-        try check(data, resp)
-        return (data, (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream")
-    }
 
     func getJSON<T: Decodable>(_ path: String, query: [String: String] = [:]) async throws -> T {
         var comps = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
@@ -995,10 +1017,6 @@ final class APIClient {
         try await getJSON("api/email/list", query: ["folder": folder, "filter": filter, "limit": String(limit)])
     }
 
-    func emailRead(uid: String, folder: String) async throws -> EmailDetail {
-        try await getJSON("api/email/read/\(uid)", query: ["folder": folder])
-    }
-
     func emailFolders() async throws -> [String] {
         let r: FoldersResponse = try await getJSON("api/email/folders")
         return r.folders
@@ -1008,18 +1026,6 @@ final class APIClient {
     /// which make URL(string:) return nil once interpolated into a query string.
     private func esc(_ s: String) -> String {
         s.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? s
-    }
-
-    func emailMarkRead(uid: String, folder: String, read: Bool) async {
-        _ = try? await sendJSON("api/email/\(read ? "mark-read" : "mark-unread")/\(esc(uid))?folder=\(esc(folder))")
-    }
-
-    func emailArchive(uid: String, folder: String) async throws {
-        try await sendJSON("api/email/archive/\(esc(uid))?folder=\(esc(folder))")
-    }
-
-    func emailDelete(uid: String, folder: String) async throws {
-        try await sendJSON("api/email/delete/\(esc(uid))?folder=\(esc(folder))", method: "DELETE")
     }
 
     func emailSend(to: String, cc: String, subject: String, body: String,
@@ -1035,52 +1041,6 @@ final class APIClient {
         }
     }
 
-    func emailSummarize(_ d: EmailDetail, folder: String) async throws -> String {
-        let r = try await sendJSON("api/email/summarize", body: [
-            "body": d.body ?? "", "subject": d.subject ?? "", "from": d.fromAddress ?? "",
-            "uid": d.uid ?? "", "folder": folder, "message_id": d.messageId ?? "",
-        ])
-        guard r["success"] as? Bool == true, let s = r["summary"] as? String else {
-            throw APIError.http(500, r["error"] as? String ?? "Summary failed")
-        }
-        return s
-    }
-
-    func emailAIReply(_ d: EmailDetail, folder: String) async throws -> String {
-        let r = try await sendJSON("api/email/ai-reply", body: [
-            "to": d.fromAddress ?? "", "subject": d.subject ?? "",
-            "original_body": d.body ?? "", "uid": d.uid ?? "",
-            "folder": folder, "message_id": d.messageId ?? "",
-        ])
-        guard r["success"] as? Bool == true, let s = r["reply"] as? String else {
-            throw APIError.http(500, r["error"] as? String ?? "Draft failed")
-        }
-        return s
-    }
-
-    /// Upload a compose attachment; returns the server token to pass to /send.
-    func composeUpload(fileURL: URL) async throws -> (token: String, filename: String) {
-        var req = request("api/email/compose-upload", method: "POST")
-        let boundary = "joebro-\(UUID().uuidString)"
-        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        var body = Data()
-        body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(fileURL.lastPathComponent)\"\r\n".data(using: .utf8)!)
-        body.append("Content-Type: application/octet-stream\r\n\r\n".data(using: .utf8)!)
-        body.append(try Data(contentsOf: fileURL))
-        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
-        req.httpBody = body
-        let (data, resp) = try await session.data(for: req)
-        try check(data, resp)
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let token = obj["token"] as? String else { throw APIError.badResponse }
-        return (token, obj["filename"] as? String ?? fileURL.lastPathComponent)
-    }
-
-    func downloadEmailAttachment(uid: String, index: Int, folder: String, filename: String) async throws -> URL {
-        try await downloadToTemp("api/email/attachment/\(uid)/\(index)", query: ["folder": folder], filename: filename)
-    }
-
     // MARK: Calendar
 
     func calendarEvents(start: Date, end: Date) async throws -> [CalEvent] {
@@ -1089,30 +1049,6 @@ final class APIClient {
             "start": df.string(from: start), "end": df.string(from: end),
         ])
         return r.events
-    }
-
-    func createEvent(summary: String, start: Date, end: Date, allDay: Bool, location: String, description: String) async throws {
-        let df = ISO8601DateFormatter()
-        try await sendJSON("api/calendar/events", body: [
-            "summary": summary,
-            "dtstart": df.string(from: start),
-            "dtend": df.string(from: end),
-            "all_day": allDay,
-            "location": location,
-            "description": description,
-        ])
-    }
-
-    func updateEvent(uid: String, summary: String, start: Date, end: Date, allDay: Bool, location: String, description: String) async throws {
-        let df = ISO8601DateFormatter()
-        try await sendJSON("api/calendar/events/\(uid)", method: "PUT", body: [
-            "summary": summary,
-            "dtstart": df.string(from: start),
-            "dtend": df.string(from: end),
-            "all_day": allDay,
-            "location": location,
-            "description": description,
-        ])
     }
 
     func deleteEvent(uid: String) async throws {
@@ -1157,25 +1093,6 @@ final class APIClient {
     func notes() async throws -> [Note] {
         let r: NotesResponse = try await getJSON("api/notes")
         return r.notes
-    }
-
-    func createNote(title: String, content: String, items: [String]) async throws {
-        var body: [String: Any] = ["title": title, "note_type": items.isEmpty ? "note" : "checklist"]
-        if !content.isEmpty { body["content"] = content }
-        if !items.isEmpty { body["items"] = items.map { ["text": $0, "done": false] } }
-        try await sendJSON("api/notes", body: body)
-    }
-
-    func toggleNoteItem(noteID: String, index: Int) async {
-        _ = try? await sendJSON("api/notes/\(noteID)/items/\(index)/toggle")
-    }
-
-    func pinNote(id: String) async {
-        _ = try? await sendJSON("api/notes/\(id)/pin")
-    }
-
-    func archiveNote(id: String) async {
-        _ = try? await sendJSON("api/notes/\(id)/archive")
     }
 
     // MARK: Documents

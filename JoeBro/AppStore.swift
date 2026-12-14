@@ -35,10 +35,6 @@ final class AppStore {
         }
     }
 
-    // Email prefetch cache — Email tab renders instantly from this
-    var emailCache: [EmailSummary]?
-    var emailFoldersCache: [String]?
-
     // Deep-link targets from chat anchors (research / calendar event)
     var pendingResearchID: String?
     var pendingEventID: String?
@@ -172,8 +168,6 @@ final class AppStore {
         await loadMCPServers()
     }
 
-    enum BackendStatus { case up, slow, down, checking }
-
     // Composer options
     var agentMode = false
     var useWeb = true          // web search on by default; the composer toggle gates it
@@ -244,11 +238,14 @@ final class AppStore {
 
     // MARK: Bootstrap
 
+    private var bootstrapping = false
     func bootstrap() async {
-        startStatusPoller()
-        startActiveChatPoller()
+        guard !bootstrapping else { return }
+        bootstrapping = true
+        defer { bootstrapping = false }
         await waitForBackend()
         await loadAll()
+        startActiveChatPoller()
     }
 
     // Live-refresh the open chat when messages are added server-side (a
@@ -263,18 +260,22 @@ final class AppStore {
     private func startActiveChatPoller() {
         activeChatPoller?.cancel()
         activeChatPoller = Task {
+            var retryAfter = Date().addingTimeInterval(15)
             while !Task.isCancelled {
                 let waitSeconds = NSApp?.isActive == false ? 15 : 4
                 try? await Task.sleep(for: .seconds(waitSeconds))
                 if Task.isCancelled { break }
-                // Keep the sidebar live: new/renamed chats (e.g. ones the Telegram
-                // bot creates) show up within a tick instead of on next launch.
-                await loadSessions()
+                // Lean only shows the Personal Agent here. Coding agents use AgentNav.
+                if Date() >= retryAfter {
+                    if sessions.isEmpty { await loadSessions() }
+                    if models.isEmpty { await loadModels() }
+                    retryAfter = Date().addingTimeInterval(45)
+                }
                 guard let sid = selectedSessionID, !isStreaming else { continue }
                 guard let tip = try? await api.sessionTip(sid) else { continue }
                 guard selectedSessionID == sid, !isStreaming else { continue }
-                // Reflect mode/model changes made elsewhere (e.g. the Telegram
-                // bot) in the composer — unless the user just changed them here.
+                // Reflect mode/model changes made elsewhere (e.g. the phone)
+                // in the composer — unless the user just changed them here.
                 if Date().timeIntervalSince(lastLocalControl) > 6 {
                     if !tip.mode.isEmpty, (tip.mode == "agent") != agentMode {
                         agentMode = (tip.mode == "agent")
@@ -286,7 +287,8 @@ final class AppStore {
                     }
                 }
                 if sid != pollSid {
-                    pollSid = sid; pollTipID = tip.lastID   // first sight — baseline, don't reload
+                    pollSid = sid; pollTipID = tip.lastID   // first sight — baseline (reload only if it never loaded)
+                    if messages.isEmpty && tip.lastID > 0 { await loadHistory(for: sid) }
                 } else if tip.lastID != pollTipID {
                     pollTipID = tip.lastID
                     await loadHistory(for: sid)
@@ -310,54 +312,14 @@ final class AppStore {
         }
     }
 
-    private func startStatusPoller() {
-        Task {
-            var tick = 0
-            var wasUp = false
-            while !Task.isCancelled {
-                tick += 1
-                let up = (await api.ping()) != nil
-                // Self-heal: if the backend was still spawning at launch the model
-                // & session lists come back empty and never retry. When it comes
-                // up, reload what's missing so the model picker fills in without a
-                // manual "Refresh models".
-                if up, !wasUp || models.isEmpty || sessions.isEmpty {
-                    if models.isEmpty { await loadModels() }
-                    if sessions.isEmpty { await loadSessions() }
-                }
-                wasUp = up
-                if activeTab != .research,
-                   let active = try? await api.researchActive(), !active.isEmpty {
-                    researchDot = true
-                }
-                if up, activeTab != .inbox, let items = try? await api.inbox() {
-                    inboxUnread = items.filter { !$0.read }.count
-                }
-                // IMAP is the expensive one — every 3rd tick is plenty.
-                if tick % 3 == 1, let unread = await api.emailUnreadTotal() {
-                    applyEmailUnread(unread)
-                }
-                try? await Task.sleep(for: .seconds(45))
-            }
-        }
-    }
-
     private func loadAll() async {
         async let s: () = loadSessions()
         async let m: () = loadModels()
         _ = await (s, m)
-        prefetchEmail()
-    }
-
-    /// Warms the inbox in the background so the Email tab opens instantly.
-    func prefetchEmail() {
-        Task.detached(priority: .utility) { [api] in
-            let list = try? await api.emailList(folder: "INBOX", filter: "all")
-            let folders = try? await api.emailFolders()
-            await MainActor.run { [weak self] in
-                if let emails = list?.emails, list?.error == nil { self?.emailCache = emails }
-                if let folders { self?.emailFoldersCache = folders }
-            }
+        // The chat selected at launch may have asked before the backend was up: load it now.
+        if let sid = selectedSessionID, messages.isEmpty {
+            loadError = nil
+            await loadHistory(for: sid)
         }
     }
 
@@ -448,10 +410,13 @@ final class AppStore {
         agentMode = sessions.first(where: { $0.id == id })?.mode == "agent"
         // A doc the AI edited while you were away — open it with the approval prompt.
         applyDeferredDocEdit(for: id)
+        if id == personalSessionID, messages.isEmpty, let cached = APIClient.cachedPersonalHistory() {
+            applyHistory(cached)      // instant: last known transcript now, the fresh one replaces it in a moment
+        }
         Task { await loadHistory(for: id) }
     }
 
-    private func loadHistory(for id: String) async {
+    func loadHistory(for id: String) async {
         do {
             let h = try await api.history(id)
             guard selectedSessionID == id else { return }
@@ -733,6 +698,19 @@ final class AppStore {
 
     /// Server-side compaction: summarizes older messages into one entry,
     /// keeps a recent tail verbatim — same endpoint the web UI uses.
+    func clearPersonalAgent() {
+        Task {
+            do {
+                let res = try await api.clearPersonalAgent()
+                if res["ok"] as? Bool == false { loadError = (res["detail"] as? String) ?? "Couldn't clear"; return }
+                if selectedSessionID == personalSessionID { messages = [] }
+                await loadHistory(for: personalSessionID)
+            } catch {
+                loadError = "Clear: " + error.localizedDescription
+            }
+        }
+    }
+
     func compactChat() {
         guard let sid = selectedSessionID, !compacting else { return }
         compacting = true
@@ -787,39 +765,6 @@ final class AppStore {
             }
         }
         return out.joined(separator: "\n\n")
-    }
-
-    func copyChat() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(chatTranscript, forType: .string)
-    }
-
-    func saveChatToDocuments() {
-        let name = sessions.first(where: { $0.id == selectedSessionID })?.name ?? "Chat"
-        let text = chatTranscript
-        Task {
-            do {
-                try await api.createDocument(title: name, content: text, language: "markdown")
-            } catch {
-                loadError = "Save: " + error.localizedDescription
-            }
-        }
-    }
-
-    /// Export the chat as PDF via a throwaway server document.
-    func exportChatPDF() async -> URL? {
-        let name = sessions.first(where: { $0.id == selectedSessionID })?.name ?? "Chat"
-        let text = chatTranscript
-        do {
-            try await api.createDocument(title: "__pdf_export__" + name, content: text, language: "markdown")
-            guard let doc = try await api.documentsLibrary(search: "__pdf_export__" + name).first else { return nil }
-            let url = try await api.exportDocumentPDF(id: doc.id, title: name)
-            await api.deleteDocument(id: doc.id)
-            return url
-        } catch {
-            loadError = "PDF: " + error.localizedDescription
-            return nil
-        }
     }
 
     // MARK: Models
@@ -993,7 +938,7 @@ final class AppStore {
 
     /// Apply the agent's queued calendar writes (create / update / delete) to the
     /// real macOS Calendar. The backend can't touch EventKit and the agent may
-    /// have run from any client (iPhone, Telegram, a task), so it queues each
+    /// have run from any client (iPhone, a task), so it queues each
     /// write at /api/calendar/pending; this drains that queue, acks what landed,
     /// and re-mirrors. Runs at launch, on a timer, and after any create_event /
     /// manage_events tool result in a Mac chat.

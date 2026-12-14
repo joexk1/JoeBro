@@ -617,9 +617,6 @@ class CalendarMixin:
     def ics_escape(value):
         return (value or "").replace("\\", "\\\\").replace("\n", "\\n").replace(";", "\\;").replace(",", "\\,")
 
-    @staticmethod
-    def ics_unescape(value):
-        return ics_unescape_text(value)
 
     @staticmethod
     def ics_datetime(value, all_day=False):
@@ -666,31 +663,7 @@ class CalendarMixin:
         lines += ["END:VEVENT", "END:VCALENDAR"]
         return "\r\n".join(self.fold_ics_line(line) for line in lines) + "\r\n"
 
-    @staticmethod
-    def unfold_ics(text):
-        lines = []
-        for line in text.replace("\r\n", "\n").split("\n"):
-            if line.startswith((" ", "\t")) and lines:
-                lines[-1] += line[1:]
-            else:
-                lines.append(line)
-        return lines
 
-    @staticmethod
-    def iso_from_ics(value, params=None, default_tz=None):
-        """ICS date/date-time -> ISO. All-day -> 'YYYY-MM-DD'. Everything else is an
-        absolute instant in UTC ('...Z'), honouring TZID; a floating time is read in
-        `default_tz` (the backend zone)."""
-        v = (value or "").strip()
-        if not v:
-            return ""
-        try:
-            x, is_date = ics_time(v, params or {}, default_tz or ZoneInfo("UTC"))
-        except ValueError:
-            return v
-        if is_date:
-            return x.isoformat()
-        return x.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     @staticmethod
     def _occ_iso(x):
@@ -720,11 +693,6 @@ class CalendarMixin:
             })
         return rows
 
-    def parse_ics_event(self, text, href="", etag=""):
-        """First occurrence of the resource (compat wrapper; use parse_ics_events)."""
-        rows = self.parse_ics_events(text, href, etag, datetime(1970, 1, 1, tzinfo=timezone.utc),
-                                     datetime(2100, 1, 1, tzinfo=timezone.utc))
-        return rows[0] if rows else None
 
     def caldav_fetch_events(self, cfg, win_start=None, win_end=None):
         now = datetime.now(timezone.utc)
@@ -1010,7 +978,7 @@ class CalendarMixin:
 
     def queue_calendar_ops(self, ops):
         """Durable queue of EventKit writes for the Mac app to apply. The agent
-        can run from any client (iOS, Telegram, a background task) with no Mac
+        can run from any client (iOS, a background task) with no Mac
         chat stream open, so the tool result alone can't carry the write —
         the Mac drains this via /api/calendar/pending whenever it is running."""
         queue = self.pref("calendar_pending_ops") or []

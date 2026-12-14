@@ -6,35 +6,13 @@ struct SidebarView: View {
     @Environment(AppStore.self) private var store
     @State private var agentsExpanded = true
     @State private var showNewCodingAgent = false
-    @State private var chatsExpanded = true
-    @State private var workspaceExpanded = UserDefaults.standard.object(forKey: "workspaceExpanded") == nil
-        ? true : UserDefaults.standard.bool(forKey: "workspaceExpanded")
-    @State private var renameTarget: ChatSessionInfo?
-    @State private var renameText = ""
-    // Collapsed project folders, persisted across launches.
-    @State private var collapsedFolders: Set<String> =
-        Set(UserDefaults.standard.stringArray(forKey: "collapsedChatFolders") ?? [])
-    // Pinned project folders, floated to the top of the list, persisted.
-    @State private var pinnedFolders: Set<String> =
-        Set(UserDefaults.standard.stringArray(forKey: "pinnedChatFolders") ?? [])
-    // The chat currently being dragged, and where it will drop (insertion line).
-    @State private var dragging: String?
-    @State private var dropEdge: DropEdge?
-    // "Rename Folder" prompt.
-    @State private var renameFolderTarget: FolderRenameTarget?
-    @State private var renameFolderText = ""
-    // "New Folder…" prompt — moves this chat into a freshly named folder.
-    @State private var newFolderTarget: ChatSessionInfo?
-    @State private var newFolderText = ""
-
     var body: some View {
         @Bindable var store = store
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Text("JoeBro")
-                    .font(.jb(15, .semibold))
-                    .tracking(-0.2)
-                    .foregroundStyle(JB.ink)
+                JoeBroJ().fill(JB.ink).frame(width: 17, height: 17)
+                    .padding(.leading, 2)
+                    .accessibilityLabel("JoeBro")
                 Spacer()
                 Button {
                     NotificationCenter.default.post(name: .jbOpenPalette, object: nil)
@@ -44,12 +22,12 @@ struct SidebarView: View {
                 .buttonStyle(JBIconButtonStyle(size: 26))
                 .help("Command palette (⌘K)")
                 Button {
-                    store.newChat()
+                    showNewCodingAgent = true
                 } label: {
                     Image(systemName: "plus")
                 }
                 .buttonStyle(JBIconButtonStyle(size: 26))
-                .help("New chat (⌘N)")
+                .help("New Agent (⌘N)")
             }
             .padding(.top, 14)
             .padding(.horizontal, 14)
@@ -59,7 +37,7 @@ struct SidebarView: View {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(JB.ink3)
                     .font(.jb(11))
-                TextField("Filter chats", text: $store.sessionSearch)
+                TextField("Filter agents", text: $store.sessionSearch)
                     .textFieldStyle(.plain)
                     .font(.jb(13))
             }
@@ -69,101 +47,56 @@ struct SidebarView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
-                    // Coding agents, as conversations (with 1-click + launcher)
+                    // ponytail: one personal agent, same thread as the phone — no workspace chats in Lean
+                    let personalOpen = AgentNav.shared.openID == nil && store.selectedSessionID == personalSessionID
+                    Button {
+                        AgentNav.shared.close()
+                        store.select(personalSessionID)
+                    } label: {
+                        let working = store.workingSessions.contains(personalSessionID)
+                        HStack(spacing: 10) {
+                            PersonalAgentFace(working: working, size: 30)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Personal Agent").font(.jb(13, .medium)).foregroundStyle(JB.ink)
+                                Text(working ? "On it" : "Standing by").font(.jb(11)).foregroundStyle(working ? JB.accent : JB.ink3)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 6).padding(.vertical, 6)
+                        .background(personalOpen ? JB.ink.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.bottom, 6)
+                    // Coding agents — T3-style orchestrator list (pinned + live + recent)
                     HStack(spacing: 4) {
-                        sectionHeader("Coding agents", expanded: $agentsExpanded)
+                        sectionHeader("Agents", expanded: $agentsExpanded)
                         Spacer(minLength: 0)
-                        Button { showNewCodingAgent = true } label: {
-                            Image(systemName: "plus").font(.jb(10, .semibold)).foregroundStyle(JB.ink3)
-                                .frame(width: 20, height: 20).contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.trailing, 8)
-                        .help("Start or resume a coding agent")
+                        Text("\(AgentNav.shared.runs.count)").font(.jbMono(11)).foregroundStyle(JB.ink3)
+                            .padding(.trailing, 12)
                     }
-                    if agentsExpanded && !AgentNav.shared.runs.isEmpty { SidebarCodingAgents() }
-                    // Chats
-                    sectionHeader("Chats", expanded: $chatsExpanded)
-                    if chatsExpanded {
-                        // Project folders first (collapsible), then ungrouped chats.
-                        let grouped = groupedSessions(store.filteredSessions)
-                        ForEach(grouped.folders, id: \.name) { group in
-                            folderHeader(group.name, count: group.sessions.count)
-                            if !collapsedFolders.contains(group.name) {
-                                ForEach(group.sessions) { session in
-                                    sessionRow(session, indented: true)
-                                }
-                                // Bottom-of-folder drop catcher: a chat dropped just
-                                // below the last chat stays IN this folder instead of
-                                // escaping into the ungrouped list below.
-                                Color.clear
-                                    .frame(maxWidth: .infinity, minHeight: 12)
-                                    .contentShape(Rectangle())
-                                    .onDrop(of: [.text], delegate: MoveDropDelegate(
-                                        dragging: $dragging,
-                                        commit: { store.moveSession($0, toFolder: group.name, sortOrder: folderBottomOrder(group.name)) }))
-                            }
-                        }
-                        VStack(alignment: .leading, spacing: 2) {
-                            ForEach(grouped.ungrouped) { session in
-                                sessionRow(session, indented: false)
-                            }
-                            if grouped.ungrouped.isEmpty && !grouped.folders.isEmpty {
-                                Color.clear.frame(height: 24)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .onDrop(of: [.text], delegate: MoveDropDelegate(
-                            dragging: $dragging,
-                            commit: { store.moveSession($0, toFolder: nil, sortOrder: ungroupedTopOrder()) }))
+                    if agentsExpanded {
+                        SidebarCodingAgents(filter: store.sessionSearch, onNewAgent: { showNewCodingAgent = true })
                     }
 
-                    // Bound project folder — visible on fresh chats too, so
-                    // you can bind a folder before the first message
-                    if store.activeTab == .chat && AgentNav.shared.openID == nil {   // a coding agent has no JoeBro chat files
-                        FileTreeSection()
-                    }
-
-                    sectionHeader("Workspace", expanded: Binding(
-                        get: { workspaceExpanded },
-                        set: { workspaceExpanded = $0; UserDefaults.standard.set($0, forKey: "workspaceExpanded") }
-                    ))
-                    if workspaceExpanded {
-                        Group {
-                            navRow(.email)
-                            navRow(.calendar)
-                            navRow(.memory)
-                            navRow(.agents)
-                            navRow(.nightShift)
-                            navRow(.tasks)
-                            navRow(.skills)
-                            navRow(.tools)
-                        }
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                        Group {
-                            navRow(.research)
-                            navRow(.inbox)
-                            navRow(.aiCheck)
-                        }
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                    }
                 }
                 .padding(.horizontal, 8)
                 .padding(.bottom, 8)
-                .animation(JB.smooth, value: workspaceExpanded)
-                .animation(JB.smooth, value: chatsExpanded)
-                .animation(JB.smooth, value: collapsedFolders)
-                .animation(JB.smooth, value: pinnedFolders)
-                .animation(JB.smooth, value: store.filteredSessions.map(\.id))
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .jbNewCodingAgent)) { _ in
+                showNewCodingAgent = true
             }
 
             Rectangle().fill(JB.line).frame(height: 1)
             HStack(spacing: 4) {
-                Image(systemName: "lock")
-                    .font(.jb(12))
-                    .foregroundStyle(JB.ink3)
-                    .frame(width: 26, height: 26)
-                    .help("Local only. Everything stays on this Mac.")
+                let nav = AgentNav.shared
+                Button { Task { await nav.refresh() } } label: {
+                    HStack(spacing: 6) {
+                        Circle().fill(nav.offline ? JB.warn : nav.hasCurrentActivity ? JB.accent : JB.ink3).frame(width: 6, height: 6)
+                        Text(nav.offline ? "Offline · Retry" : nav.hasCurrentActivity ? "Connected" : "Syncing…")
+                            .font(.jb(11, .medium)).foregroundStyle(JB.ink3)
+                    }.padding(.leading, 6).frame(height: 26).contentShape(Rectangle())
+                }.buttonStyle(.plain).help("Refresh agents")
                 Spacer()
                 JBMenu(closesOnPick: false) {
                     GlassTunerPopover()
@@ -191,283 +124,11 @@ struct SidebarView: View {
                 }
             }
         }
-        .sheet(item: $renameTarget) { session in
-            VStack(spacing: 14) {
-                Text("Rename Chat")
-                    .font(.jb(14, .semibold))
-                TextField("Chat name", text: $renameText)
-                    .jbField()
-                    .frame(width: 280)
-                    .onSubmit {
-                        store.renameSession(session.id, to: renameText)
-                        renameTarget = nil
-                    }
-                HStack {
-                    Button("Cancel") { renameTarget = nil }
-                        .keyboardShortcut(.cancelAction)
-                    Button("Rename") {
-                        store.renameSession(session.id, to: renameText)
-                        renameTarget = nil
-                    }
-                    .buttonStyle(.jbPrimary)
-                    .tint(JB.accent)
-                    .disabled(renameText.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-            }
-            .padding(24)
-            .onAppear { renameText = session.name }
+        .task { if AgentNav.shared.openID == nil && store.selectedSessionID == nil { store.select(personalSessionID) } }
+        // Closing/hiding the open agent always lands on the Personal Agent.
+        .onChange(of: AgentNav.shared.openID) { _, new in
+            if new == nil && store.selectedSessionID != personalSessionID { store.select(personalSessionID) }
         }
-        .sheet(item: $newFolderTarget) { session in
-            VStack(spacing: 14) {
-                Text("New Project Folder")
-                    .font(.jb(14, .semibold))
-                TextField("Folder name", text: $newFolderText)
-                    .jbField()
-                    .frame(width: 280)
-                    .onSubmit {
-                        store.setFolder(session.id, folder: newFolderText)
-                        newFolderTarget = nil
-                    }
-                HStack {
-                    Button("Cancel") { newFolderTarget = nil }
-                        .keyboardShortcut(.cancelAction)
-                    Button("Create") {
-                        store.setFolder(session.id, folder: newFolderText)
-                        newFolderTarget = nil
-                    }
-                    .buttonStyle(.jbPrimary)
-                    .tint(JB.accent)
-                    .disabled(newFolderText.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-            }
-            .padding(24)
-            .onAppear { newFolderText = "" }
-        }
-        .sheet(item: $renameFolderTarget) { target in
-            VStack(spacing: 14) {
-                Text("Rename Project Folder")
-                    .font(.jb(14, .semibold))
-                TextField("Folder name", text: $renameFolderText)
-                    .jbField()
-                    .frame(width: 280)
-                    .onSubmit { commitFolderRename(target.name) }
-                HStack {
-                    Button("Cancel") { renameFolderTarget = nil }
-                        .keyboardShortcut(.cancelAction)
-                    Button("Rename") { commitFolderRename(target.name) }
-                        .buttonStyle(.jbPrimary)
-                        .tint(JB.accent)
-                        .disabled(renameFolderText.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-            }
-            .padding(24)
-        }
-    }
-
-    // MARK: - Project-folder grouping
-
-    private struct FolderGroup { var name: String; var sessions: [ChatSessionInfo] }
-
-    /// Split the (already pin-sorted, search-filtered) sessions into project
-    /// folders + ungrouped chats, preserving the incoming order in each.
-    private func groupedSessions(_ list: [ChatSessionInfo]) -> (folders: [FolderGroup], ungrouped: [ChatSessionInfo]) {
-        var order: [String] = []
-        var byFolder: [String: [ChatSessionInfo]] = [:]
-        var ungrouped: [ChatSessionInfo] = []
-        for s in list {
-            let f = s.folder?.trimmingCharacters(in: .whitespaces) ?? ""
-            if f.isEmpty {
-                ungrouped.append(s)
-            } else {
-                if byFolder[f] == nil { order.append(f) }
-                byFolder[f, default: []].append(s)
-            }
-        }
-        let folders = order
-            .sorted { a, b in
-                // Pinned folders float to the top, then alphabetical.
-                let pa = pinnedFolders.contains(a), pb = pinnedFolders.contains(b)
-                if pa != pb { return pa }
-                return a.localizedCaseInsensitiveCompare(b) == .orderedAscending
-            }
-            .map { FolderGroup(name: $0, sessions: byFolder[$0] ?? []) }
-        return (folders, ungrouped)
-    }
-
-    private func toggleFolder(_ name: String) {
-        if collapsedFolders.contains(name) { collapsedFolders.remove(name) }
-        else { collapsedFolders.insert(name) }
-        UserDefaults.standard.set(Array(collapsedFolders), forKey: "collapsedChatFolders")
-    }
-
-    private func togglePinFolder(_ name: String) {
-        if pinnedFolders.contains(name) { pinnedFolders.remove(name) }
-        else { pinnedFolders.insert(name) }
-        UserDefaults.standard.set(Array(pinnedFolders), forKey: "pinnedChatFolders")
-    }
-
-    /// Apply a folder rename and carry the collapsed/pinned state to the new name.
-    private func commitFolderRename(_ old: String) {
-        let new = renameFolderText.trimmingCharacters(in: .whitespaces)
-        renameFolderTarget = nil
-        guard !new.isEmpty, new != old else { return }
-        if collapsedFolders.remove(old) != nil {
-            collapsedFolders.insert(new)
-            UserDefaults.standard.set(Array(collapsedFolders), forKey: "collapsedChatFolders")
-        }
-        if pinnedFolders.remove(old) != nil {
-            pinnedFolders.insert(new)
-            UserDefaults.standard.set(Array(pinnedFolders), forKey: "pinnedChatFolders")
-        }
-        store.renameFolder(old, to: new)
-    }
-
-    // Drag-reorder helpers: fractional sort_order lets a chat slot between two
-    // others without renumbering the rest.
-    private func sessionsInFolder(_ folder: String?) -> [ChatSessionInfo] {
-        let key = folder?.trimmingCharacters(in: .whitespaces) ?? ""
-        return store.sessions
-            .filter { ($0.folder?.trimmingCharacters(in: .whitespaces) ?? "") == key }
-            .sorted { ($0.sortOrder ?? 0) < ($1.sortOrder ?? 0) }
-    }
-    /// Order value placing a dragged chat just above `target`.
-    private func orderBefore(_ target: ChatSessionInfo) -> Double {
-        let group = sessionsInFolder(target.folder)
-        let targetOrder = target.sortOrder ?? 0
-        guard let idx = group.firstIndex(where: { $0.id == target.id }), idx > 0 else {
-            return targetOrder - 1
-        }
-        let prev = group[idx - 1].sortOrder ?? (targetOrder - 2)
-        return (prev + targetOrder) / 2
-    }
-    private func folderTopOrder(_ folder: String) -> Double {
-        (sessionsInFolder(folder).compactMap { $0.sortOrder }.min() ?? 0) - 1
-    }
-    private func folderBottomOrder(_ folder: String) -> Double {
-        (sessionsInFolder(folder).compactMap { $0.sortOrder }.max() ?? 0) + 1
-    }
-    private func ungroupedTopOrder() -> Double {
-        (sessionsInFolder(nil).compactMap { $0.sortOrder }.min() ?? 0) - 1
-    }
-    /// Order value placing a dragged chat just below `target`.
-    private func orderAfter(_ target: ChatSessionInfo) -> Double {
-        let group = sessionsInFolder(target.folder)
-        let targetOrder = target.sortOrder ?? 0
-        guard let idx = group.firstIndex(where: { $0.id == target.id }), idx < group.count - 1 else {
-            return targetOrder + 1
-        }
-        let next = group[idx + 1].sortOrder ?? (targetOrder + 2)
-        return (targetOrder + next) / 2
-    }
-    private var dropLine: some View {
-        RoundedRectangle(cornerRadius: 1.5)
-            .fill(JB.accent)
-            .frame(height: 2.5)
-            .padding(.horizontal, 6)
-    }
-
-    private func folderHeader(_ name: String, count: Int) -> some View {
-        let collapsed = collapsedFolders.contains(name)
-        return Button {
-            withAnimation(JB.snap) { toggleFolder(name) }
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "chevron.right")
-                    .font(.jb(8, .semibold))
-                    .foregroundStyle(JB.ink3)
-                    .rotationEffect(.degrees(collapsed ? 0 : 90))
-                Image(systemName: "folder")
-                    .font(.jb(11))
-                    .foregroundStyle(JB.ink2)
-                Text(name)
-                    .font(.jb(12, .medium))
-                    .foregroundStyle(JB.ink)
-                    .lineLimit(1)
-                Text("\(count)")
-                    .font(.jb(10.5))
-                    .foregroundStyle(JB.ink3)
-                if pinnedFolders.contains(name) {
-                    Image(systemName: "pin.fill")
-                        .font(.jb(8))
-                        .foregroundStyle(JB.accent)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .jbHoverRow()
-        .jbContextMenu {
-            Button("Rename Folder") {
-                renameFolderText = name
-                renameFolderTarget = FolderRenameTarget(name: name)
-            }
-            Button(pinnedFolders.contains(name) ? "Unpin Folder" : "Pin Folder") {
-                togglePinFolder(name)
-            }
-        }
-        .onDrop(of: [.text], delegate: MoveDropDelegate(
-            dragging: $dragging,
-            commit: { store.moveSession($0, toFolder: name, sortOrder: folderTopOrder(name)) }))
-    }
-
-    /// One chat row with the shared context menu (pin / rename / folder / delete).
-    @ViewBuilder
-    private func sessionRow(_ session: ChatSessionInfo, indented: Bool) -> some View {
-        SessionRow(session: session,
-                   isSelected: store.activeTab == .chat && session.id == store.selectedSessionID && AgentNav.shared.openID == nil,
-                   isWorking: store.workingSessions.contains(session.id),
-                   hasDocAlert: store.docAlertSessions.contains(session.id))
-            .padding(.leading, indented ? 14 : 0)
-            .transition(.opacity.combined(with: .offset(y: -4)))
-            .onTapGesture { AgentNav.shared.close(); store.select(session.id) }
-            .jbContextMenu {
-                Button(session.isImportant == true ? "Unpin" : "Pin") { store.togglePin(session.id) }
-                Button("Rename") { renameTarget = session }
-                JBMenu("Add to Project Folder") {
-                    ForEach(store.folderNames, id: \.self) { name in
-                        Button(name) { store.setFolder(session.id, folder: name) }
-                    }
-                    if !store.folderNames.isEmpty { Divider() }
-                    Button("New Folder…") {
-                        newFolderText = ""
-                        newFolderTarget = session
-                    }
-                }
-                if let folder = session.folder, !folder.isEmpty {
-                    Button("Remove from Folder") { store.setFolder(session.id, folder: "") }
-                }
-                Button("Delete", role: .destructive) {
-                    if JBConfirm.delete("chat", session.name) { store.deleteSession(session.id) }
-                }
-            }
-            .opacity(dragging == session.id ? 0.4 : 1)
-            .overlay(alignment: .top) {
-                if dragging != nil, dropEdge == DropEdge(id: session.id, below: false) { dropLine }
-            }
-            .overlay(alignment: .bottom) {
-                if dragging != nil, dropEdge == DropEdge(id: session.id, below: true) { dropLine }
-            }
-            .background {
-                GeometryReader { geo in
-                    Color.clear.onDrop(of: [.text], delegate: RowReorderDelegate(
-                        height: geo.size.height,
-                        targetID: session.id,
-                        dragging: $dragging,
-                        dropEdge: $dropEdge,
-                        commit: { dragged, below in
-                            let order = below ? orderAfter(session) : orderBefore(session)
-                            store.moveSession(dragged, toFolder: session.folder, sortOrder: order)
-                        }))
-                }
-            }
-            .onDrag {
-                dragging = session.id
-                dropEdge = nil
-                return NSItemProvider(object: session.id as NSString)
-            }
     }
 
     private func sectionHeader(_ text: String, expanded: Binding<Bool>) -> some View {
@@ -487,364 +148,7 @@ struct SidebarView: View {
         .padding(.top, 14)
         .padding(.bottom, 4)
     }
-
-    private func navRow(_ tab: WorkspaceTab) -> some View {
-        NavRowView(tab: tab, isSelected: store.activeTab == tab,
-                   showDot: (tab == .email && store.emailDot) || (tab == .research && store.researchDot) || (tab == .inbox && store.inboxUnread > 0),
-                   bounce: tab == .email && store.emailBounce,
-                   working: tab == .research && store.researchRun != nil) {
-            store.activeTab = tab
-        }
-    }
 }
 
-private struct NavRowView: View {
-    @Environment(AppStore.self) var store
-    let tab: WorkspaceTab
-    let isSelected: Bool
-    let showDot: Bool
-    var bounce = false
-    var working = false
-    let action: () -> Void
-    @State private var bounceY: CGFloat = 0
-
-    var body: some View {
-        HStack(spacing: 9) {
-            JBSymbol(name: tab.icon, size: 14)
-                .foregroundStyle(isSelected ? JB.ink : JB.ink2)
-                .frame(width: 20)
-            Text(tab.title)
-                .font(.jb(13, isSelected ? .medium : .regular))
-                .foregroundStyle(isSelected ? JB.ink : JB.ink2)
-            Spacer()
-            if working {
-                JBSpinner()
-            }
-            if showDot && !working {
-                Circle()
-                    .fill(JB.accent)
-                    .frame(width: 6, height: 6)
-                    .offset(y: bounceY)
-                    .transition(.scale.combined(with: .opacity))
-            }
-        }
-        .animation(JB.snap, value: showDot)
-        .onChange(of: bounce, initial: true) { _, on in
-            if on {
-                withAnimation(.easeInOut(duration: 0.45).repeatForever(autoreverses: true)) {
-                    bounceY = -4
-                }
-            } else {
-                withAnimation(JB.snap) { bounceY = 0 }
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .jbHoverRow(selected: isSelected)
-        .contentShape(RoundedRectangle(cornerRadius: JB.rControl))
-        .onTapGesture(perform: action)
-    }
-}
-
-// MARK: - Bound-folder file tree
-
-struct FileTreeSection: View {
-    @Environment(AppStore.self) private var store
-    @State private var showBind = false
-    @State private var filesExpanded = UserDefaults.standard.object(forKey: "filesExpanded") == nil
-        ? true : UserDefaults.standard.bool(forKey: "filesExpanded")
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 4) {
-                Button {
-                    withAnimation(JB.smooth) {
-                        filesExpanded.toggle()
-                        UserDefaults.standard.set(filesExpanded, forKey: "filesExpanded")
-                    }
-                } label: {
-                    JBSectionHeader(title: "Files") {
-                        Image(systemName: "chevron.right")
-                            .font(.jb(8, .semibold))
-                            .foregroundStyle(JB.ink3)
-                            .rotationEffect(.degrees(filesExpanded ? 90 : 0))
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                if let wd = store.workdirPath {
-                    Text((wd as NSString).lastPathComponent)
-                        .font(.jb(10.5))
-                        .foregroundStyle(JB.ink3)
-                        .lineLimit(1)
-                }
-                if store.workdirPath != nil {
-                    Button {
-                        store.refreshTree()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.jb(9))
-                            .foregroundStyle(JB.ink3)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.top, 14)
-            .padding(.bottom, 4)
-
-            if filesExpanded && store.workdirPath == nil {
-                // Empty state: bind a local project folder.
-                Button {
-                    showBind = true
-                } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: "folder.badge.plus")
-                            .font(.jb(12))
-                        Text("Bind to a folder")
-                            .font(.jb(12))
-                        Spacer()
-                    }
-                    .foregroundStyle(JB.ink2)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .jbHoverRow()
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .padding(.horizontal, 8)
-                .sheet(isPresented: $showBind) {
-                    #if PERSONAL
-                    PersonalFolderPicker()
-                    #else
-                    FolderPickerSheet()
-                    #endif
-                }
-            }
-
-            if filesExpanded && store.workdirPath != nil {
-                FileTreeLevel(sub: "", depth: 0)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-        }
-        .animation(.spring(duration: 0.28), value: filesExpanded)
-    }
-
-
-}
-
-private struct FileTreeLevel: View {
-    @Environment(AppStore.self) private var store
-    let sub: String
-    let depth: Int
-
-    var body: some View {
-        let entries = (store.treeEntries[sub] ?? []).sorted {
-            if $0.isDir != $1.isDir { return $0.isDir }
-            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
-        }
-        ForEach(entries) { entry in
-            let path = sub.isEmpty ? entry.name : sub + "/" + entry.name
-            FileTreeRow(entry: entry, path: path, depth: depth)
-            if entry.isDir && store.expandedDirs.contains(path) {
-                FileTreeLevel(sub: path, depth: depth + 1)
-            }
-        }
-    }
-}
-
-private struct FileTreeRow: View {
-    @Environment(AppStore.self) private var store
-    let entry: WorkdirEntry
-    let path: String
-    let depth: Int
-
-    var body: some View {
-        HStack(spacing: 6) {
-            if entry.isDir {
-                Image(systemName: "chevron.right")
-                    .font(.jb(7, .semibold))
-                    .foregroundStyle(JB.ink3)
-                    .rotationEffect(.degrees(store.expandedDirs.contains(path) ? 90 : 0))
-                Image(systemName: "folder")
-                    .font(.jb(11))
-                    .foregroundStyle(JB.ink2)
-            } else {
-                Image(systemName: fileIcon)
-                    .font(.jb(11))
-                    .foregroundStyle(JB.ink2)
-                    .padding(.leading, 13)
-            }
-            Text(entry.name)
-                .font(.jb(12))
-                .foregroundStyle(JB.ink)
-                .lineLimit(1)
-            Spacer(minLength: 0)
-        }
-        .padding(.vertical, 4)
-        .padding(.leading, 10 + CGFloat(depth) * 14)
-        .padding(.trailing, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .jbHoverRow()
-        .contentShape(RoundedRectangle(cornerRadius: JB.rControl))
-        .onTapGesture {
-            if entry.isDir {
-                withAnimation(JB.snap) { store.toggleDir(path) }
-            } else {
-                store.openWorkdirFile(sub: path)
-            }
-        }
-        .jbContextMenu {
-            Button("Rename…") { promptRename() }
-            Button("Delete", role: .destructive) {
-                if JBConfirm.delete(entry.isDir ? "folder" : "file", entry.name) { store.deleteWorkdirFile(sub: path) }
-            }
-        }
-    }
-
-    /// Native rename prompt (works for files and folders).
-    private func promptRename() {
-        let alert = NSAlert()
-        alert.messageText = "Rename \(entry.isDir ? "folder" : "file")"
-        alert.informativeText = entry.name
-        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        input.stringValue = entry.name
-        alert.accessoryView = input
-        alert.addButton(withTitle: "Rename")
-        alert.addButton(withTitle: "Cancel")
-        alert.window.initialFirstResponder = input
-        if alert.runModal() == .alertFirstButtonReturn {
-            store.renameWorkdirFile(sub: path, newName: input.stringValue)
-        }
-    }
-
-    private var fileIcon: String {
-        switch (entry.name as NSString).pathExtension.lowercased() {
-        case "md", "markdown": return "doc.richtext"
-        case "pdf": return "doc"
-        case "png", "jpg", "jpeg", "webp", "gif": return "photo"
-        case "py", "js", "ts", "swift", "sh", "json", "html", "css": return "chevron.left.forwardslash.chevron.right"
-        default: return "doc.text"
-        }
-    }
-}
-
-private struct SessionRow: View {
-    let session: ChatSessionInfo
-    let isSelected: Bool
-    var isWorking = false
-    var hasDocAlert = false
-    @State private var bounceY: CGFloat = 0
-
-    /// Compact mono timestamp: 5m, 3h, 2d, then a short date.
-    private var timeLabel: String {
-        guard let raw = session.createdAt?.value else { return "" }
-        let date: Date? = parseISO(raw) ?? Double(raw).map { Date(timeIntervalSince1970: $0 > 1e11 ? $0 / 1000 : $0) }
-        guard let date else { return "" }
-        let secs = Date().timeIntervalSince(date)
-        if secs < 60 { return "now" }
-        if secs < 3600 { return "\(Int(secs / 60))m" }
-        if secs < 86400 { return "\(Int(secs / 3600))h" }
-        if secs < 86400 * 7 { return "\(Int(secs / 86400))d" }
-        return date.formatted(.dateTime.month(.abbreviated).day())
-    }
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Text(session.name)
-                .font(.jb(13))
-                .foregroundStyle(isSelected ? JB.ink : JB.ink2)
-                .lineLimit(1)
-            Spacer(minLength: 0)
-            if hasDocAlert && !isWorking {
-                Circle()
-                    .fill(JB.accent)
-                    .frame(width: 6, height: 6)
-                    .offset(y: bounceY)
-                    .transition(.scale.combined(with: .opacity))
-                    .help("The AI edited a document. Open this chat to review.")
-            }
-            if isWorking {
-                JBSpinner()
-                    .help("Working")
-            }
-            if session.isImportant == true {
-                Image(systemName: "pin.fill")
-                    .font(.jb(8))
-                    .foregroundStyle(JB.accent)
-            }
-            if session.mode == "agent" {
-                JBIcon(.tools, size: 11)
-                    .foregroundStyle(JB.ink3)
-            }
-            Text(timeLabel)
-                .font(.jb(10.5))
-                .foregroundStyle(JB.ink3)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .jbHoverRow(selected: isSelected)
-        .contentShape(RoundedRectangle(cornerRadius: JB.rControl))
-        .animation(JB.snap, value: hasDocAlert)
-        .onChange(of: hasDocAlert, initial: true) { _, on in
-            if on {
-                withAnimation(.easeInOut(duration: 0.45).repeatForever(autoreverses: true)) {
-                    bounceY = -4
-                }
-            } else {
-                withAnimation(JB.snap) { bounceY = 0 }
-            }
-        }
-    }
-}
-
-
-private struct DropEdge: Equatable { let id: String; let below: Bool }
-
-/// Reorder drop for a chat row: tracks whether the cursor is over the top or
-/// bottom half (so you can drop ABOVE or BELOW any chat — an insertion line
-/// shows where), uses MOVE semantics (no green "+"), commits once on drop.
-private struct RowReorderDelegate: DropDelegate {
-    let height: CGFloat
-    let targetID: String
-    @Binding var dragging: String?
-    @Binding var dropEdge: DropEdge?
-    let commit: (String, Bool) -> Void
-    func validateDrop(info: DropInfo) -> Bool { dragging != nil }
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        guard dragging != nil else { dropEdge = nil; return nil }
-        let edge = DropEdge(id: targetID, below: info.location.y > height / 2)
-        if dropEdge != edge { dropEdge = edge }
-        return DropProposal(operation: .move)
-    }
-    func dropExited(info: DropInfo) {
-        if dropEdge?.id == targetID { dropEdge = nil }
-    }
-    func performDrop(info: DropInfo) -> Bool {
-        guard let d = dragging else { return false }
-        commit(d, info.location.y > height / 2)
-        dragging = nil
-        dropEdge = nil
-        return true
-    }
-}
-
-/// Drop a chat onto a folder header (file it) or the ungrouped zone (ungroup it).
-/// MOVE semantics (no green "+"); commits once on drop.
-private struct MoveDropDelegate: DropDelegate {
-    @Binding var dragging: String?
-    let commit: (String) -> Void
-    func validateDrop(info: DropInfo) -> Bool { dragging != nil }
-    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
-    func performDrop(info: DropInfo) -> Bool {
-        if let d = dragging { commit(d) }
-        dragging = nil
-        return true
-    }
-}
-
-private struct FolderRenameTarget: Identifiable {
-    let id = UUID()
-    let name: String
-}
+/// The one Personal Agent thread, shared with the phone.
+let personalSessionID = "joebro_ios_main"

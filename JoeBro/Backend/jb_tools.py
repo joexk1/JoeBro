@@ -98,7 +98,7 @@ class ToolsMixin:
         actually run in the current context, or the model wastes a round calling
         them and then apologises (e.g. create_document in a plain chat with no
         bound folder)."""
-        # The Telegram orchestrator bot MANAGES chats/agents — it never codes or
+        # The orchestrator (Personal Agent) MANAGES chats/agents — it never codes or
         # touches files itself (it delegates that to chats). So it gets the
         # high-level tools only, with bash/python/file tools removed.
         if str(f.get("orchestrator") or "").lower() in ("1", "true", "yes"):
@@ -1865,9 +1865,8 @@ class ToolsMixin:
                 raise ValueError("send requires message")
             # Delegate: run a turn IN the target chat with ITS model, mode,
             # bound folder and stored permission level. Full Access also enables
-            # the terminal for that chat. If the bot's "ask before commands &
-            # edits" is on, route the chat's approval prompts back to Telegram via
-            # the orchestrator's live emit (set on self during the bot's run).
+            # the terminal for that chat. With ask_permission on, the chat's approval
+            # prompts go out through the orchestrator's live emit (set on self during its run).
             perm = (target.get("permission_mode") or "sandbox").lower()
             if perm == "full" and not self._phone_may_run(form):
                 perm = "sandbox"       # the phone cannot borrow a chat's Full Access
@@ -1878,11 +1877,9 @@ class ToolsMixin:
                    "allow_web_search": "true"}
             if perm == "full":
                 sub["allow_bash"] = "true"
-            if bool(self.pref("bot_ask_permissions")) or str((form or {}).get("ask_permission") or "").lower() in ("1", "true", "yes"):
+            if str((form or {}).get("ask_permission") or "").lower() in ("1", "true", "yes"):
                 sub["ask_permission"] = "true"
-                # doc-edit approval only for Telegram (no editor there); the phone has none either but no prompt UI for it
-                from_bot = str((form or {}).get("session") or "").startswith("bot_tg_")
-                if (from_bot and bool(self.pref("bot_ask_permissions"))) or str((form or {}).get("ask_doc_edit") or "").lower() in ("1", "true", "yes"):
+                if str((form or {}).get("ask_doc_edit") or "").lower() in ("1", "true", "yes"):
                     sub["ask_doc_edit"] = "true"
             reply, _meta = self.bot_run(sub, emit=getattr(self, "_perm_emit", None))
             self._remember_focus(form, target["id"], target.get("name"))

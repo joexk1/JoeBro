@@ -9,8 +9,8 @@ also the honest answer to "where are you up to?".
 
 **Reminders** are one-shot: "remind me at six to email him". Scheduled tasks
 already cover *recurring* work; this covers the thing you say out loud on a
-phone, and it comes back to you as a notification (the Inbox always, push or
-Telegram when those are set up).
+phone, and it comes back to you as a notification (the Inbox always, push
+when it is set up).
 """
 from jb_core import *  # noqa: F401,F403
 from jb_prompt import JOEBRO_DEFAULT_SOUL
@@ -232,7 +232,12 @@ class PersonalMixin:
                 rid = (row or {}).get("id") or ""
             if not rid:
                 raise ValueError("which reminder? pass id (from list) or matching text")
-            self.store.exec("update reminders set status='cancelled' where id=?", (rid,))
+            with self.store.lock:
+                db = self.store.db()
+                with db:
+                    changed = db.execute("update reminders set status='cancelled' where id=? and status='pending'", (rid,))
+                    if changed.rowcount != 1:
+                        raise ValueError("No matching pending reminder. List reminders again.")
             return json.dumps({"ok": True, "cancelled": rid})
         raise ValueError(f"unknown manage_reminders action '{action}' (list, cancel)")
 

@@ -39,6 +39,10 @@ final class LocalBackend {
         ]
         var env = ProcessInfo.processInfo.environment
         env["PYTHONUNBUFFERED"] = "1"
+        // Prod: harnesses run on this Mac, beside the backend. Never an SSH host map, never the
+        // personal Claude account switch, whatever the launching environment carries.
+        env["JOEBRO_SSH_HOSTS"] = "{}"
+        env.removeValue(forKey: "JOEBRO_CLAUDE_PROFILE_HOSTS")
         p.environment = env
         FileManager.default.createFile(atPath: logURL.path, contents: nil)
         let logFH = try? FileHandle(forWritingTo: logURL)
@@ -127,8 +131,20 @@ struct JoeBroApp: App {
 
     init() {
         JBFonts.register()
-        if !DemoMode.active { LocalBackend.shared.start() }
-        _ = UpdaterManager.shared   // start Sparkle's scheduled update checks
+        if !DemoMode.active {
+            LocalBackend.shared.start()
+            _ = UpdaterManager.shared   // start Sparkle's scheduled update checks
+        }
+        #if DEBUG
+        if DemoShots.dir != nil {
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            let s = store
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(0.8))
+                await DemoShots.runHeadless(store: s)
+            }
+        }
+        #endif
     }
 
     var body: some Scene {
@@ -139,15 +155,18 @@ struct JoeBroApp: App {
                 .font(.jbBody)
                 .tint(JB.accent)
                 .task { await store.bootstrap() }
-                #if DEBUG
-                .task { await DemoShots.run(store: store) }
-                #endif
         }
         .windowStyle(.hiddenTitleBar)
+        // One main window: every launch (update, restart, login) opens it. Restoring "no windows open"
+        // left JoeBro running with nothing on screen.
+        .defaultLaunchBehavior(.presented)
+        .restorationBehavior(.disabled)
         .commands {
             CommandGroup(after: .newItem) {
-                Button("New Chat") { store.newChat() }
-                    .keyboardShortcut("n", modifiers: .command)
+                Button("New Agent") {
+                    NotificationCenter.default.post(name: .jbNewCodingAgent, object: nil)
+                }
+                .keyboardShortcut("n", modifiers: .command)
             }
             CommandMenu("Go") {
                 Button("Command Palette") {
@@ -159,9 +178,29 @@ struct JoeBroApp: App {
                 }
                 .keyboardShortcut("\\", modifiers: .command)
                 Divider()
-                ForEach(Array(JBPanelOrder.jumpTabs.enumerated()), id: \.element) { idx, tab in
-                    Button(tab.title) { store.activeTab = tab }
-                        .keyboardShortcut(KeyEquivalent(Character("\(idx + 1)")), modifiers: .command)
+                // Terminal-style split: up to 4 agents side by side. ⌘-click an agent in the sidebar also splits.
+                Button("Split Pane") { AgentNav.shared.splitNext(); store.activeTab = .chat }
+                    .keyboardShortcut("d", modifiers: .command)
+                    .disabled(AgentNav.shared.panes.isEmpty || AgentNav.shared.panes.count >= AgentNav.maxPanes)
+                Button("Close Pane") { if let id = AgentNav.shared.openID { AgentNav.shared.closePane(id) } }
+                    .keyboardShortcut("w", modifiers: [.command, .shift])
+                    .disabled(AgentNav.shared.panes.isEmpty)   // never disabled with a pane open: ⇧⌘W would fall through to closing the window
+                Button("Next Pane") { let n = AgentNav.shared; if !n.panes.isEmpty { n.focus = (n.focus + 1) % n.panes.count } }
+                    .keyboardShortcut("]", modifiers: .command)
+                Button("Previous Pane") { let n = AgentNav.shared; if !n.panes.isEmpty { n.focus = (n.focus + n.panes.count - 1) % n.panes.count } }
+                    .keyboardShortcut("[", modifiers: .command)
+                Divider()
+                let visible = AgentNav.shared.shortcutRuns(search: store.sessionSearch)
+                ForEach(0..<10) { index in
+                    let number = (index + 1) % 10
+                    Button(visible.indices.contains(index) ? visible[index].title : "Agent \(index + 1)") {
+                        let current = AgentNav.shared.shortcutRuns(search: store.sessionSearch)
+                        guard current.indices.contains(index) else { return }
+                        AgentNav.shared.open(current[index].id)
+                        store.activeTab = .chat
+                    }
+                    .keyboardShortcut(KeyEquivalent(Character(String(number))), modifiers: .command)
+                    .disabled(!visible.indices.contains(index))
                 }
             }
         }
@@ -173,73 +212,78 @@ struct JoeBroApp: App {
                 .font(.jbBody)
                 .tint(JB.accent)
         }
-
-        // Pop-out editor — same surface, own window. Shares the store, so
-        // tabs/autosave/AI co-editing all behave identically.
-        Window("JoeBro Editor", id: "editor") {
-            ZStack {
-                WallpaperBackground()
-                EditorPane()
-                    .padding(12)
-                    .padding(.top, 26)   // traffic lights
-            }
-            .ignoresSafeArea()
-            .frame(minWidth: 520, minHeight: 480)
-            .environment(store)
-            .environment(GlassSettings.shared)
-            .font(.jbBody)
-            .tint(JB.accent)
-            .onAppear { store.editorDetached = true }
-            .onDisappear { store.editorDetached = false }
-        }
-        .windowStyle(.hiddenTitleBar)
     }
-}
-
-/// Locks the window to the screen's aspect ratio + a sane minimum size,
-/// so every layout scales proportionally instead of spilling.
-struct WindowConfigurator: NSViewRepresentable {
-    /// The narrowest the content may get. Raised here so that, at the locked
-    /// aspect ratio, the window is never shorter than the layout needs.
-    @Binding var minWidth: CGFloat
-
-    func makeNSView(context: Context) -> NSView {
-        let v = NSView()
-        DispatchQueue.main.async {
-            guard let window = v.window, let screen = window.screen ?? NSScreen.main else { return }
-            let s = screen.visibleFrame.size
-            window.aspectRatio = s
-            window.minSize = NSSize(width: s.width * 0.55, height: s.height * 0.55)
-            // SwiftUI enforces the content's minimum width, but with the aspect
-            // ratio locked the height just follows the width: at 880 wide on a
-            // 16:9 screen the window is ~480 tall, shorter than the 560 the
-            // layout needs, and the content clips. Widen the minimum until the
-            // matching height fits.
-            let chrome = window.frame.height - window.contentLayoutRect.height
-            let widthForHeight = ((RootView.minContent.height + chrome) * s.width / s.height).rounded(.up)
-            minWidth = max(RootView.minContent.width, widthForHeight)
-        }
-        return v
-    }
-    func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
 struct RootView: View {
-    /// The dot-sphere intro plays once per launch (not in demo/screenshot runs unless asked).
-    @State private var intro = !DemoMode.active || ProcessInfo.processInfo.arguments.contains("-JoeBroIntro")
-    /// Smallest size the main layout fits in without clipping.
-    static let minContent = CGSize(width: 880, height: 560)
-    @State private var minWidth = RootView.minContent.width
+    // ponytail: no aspect lock, tiny floor — any shape and size.
+    static let minContent = CGSize(width: 360, height: 320)
+    #if !PERSONAL
+    @AppStorage("jb.evolvedNoticeSeen") private var evolvedNoticeSeen = false
+    @State private var showEvolved = false
+    #endif
 
     var body: some View {
         ZStack {
-            WindowConfigurator(minWidth: $minWidth).frame(width: 0, height: 0)
             WallpaperBackground()
             MainSplitView()
-            if intro { JBIntro { withAnimation(.easeOut(duration: 0.2)) { intro = false } }.transition(.opacity) }
         }
         .ignoresSafeArea()
-        .frame(minWidth: minWidth, minHeight: RootView.minContent.height)
+        .frame(minWidth: RootView.minContent.width, minHeight: RootView.minContent.height)
         .preferredColorScheme(nil)
+        #if !PERSONAL
+        .onAppear {
+            if !evolvedNoticeSeen && !DemoMode.active {
+                showEvolved = true
+            }
+        }
+        .sheet(isPresented: $showEvolved, onDismiss: { evolvedNoticeSeen = true }) {
+            JoeBroEvolvedSheet {
+                evolvedNoticeSeen = true
+                showEvolved = false
+            }
+        }
+        #endif
     }
+}
+
+#if !PERSONAL
+private struct JoeBroEvolvedSheet: View {
+    let onContinue: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("LOCAL-FIRST · UNIFIED BACKEND")
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundStyle(.secondary)
+            Text("JoeBro has evolved")
+                .font(.system(size: 24, weight: .semibold))
+            Text("JoeBro is local-first, and all the useful features — your personal agent, live voice, shared memory, tools, and coding-agent orchestration — have moved into one unified local backend to make the app faster, leaner, and better across Mac and iPhone.")
+                .font(.system(size: 13.5))
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Still want the previous workspace layout or the Rust desktop app? Legacy JoeBro stays available in the JoeBro-Legacy repo with the final workspace releases for macOS, iOS, and Rust.")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 12) {
+                if let url = URL(string: "https://github.com/joexk1/JoeBro-Legacy") {
+                    Link("Legacy JoeBro ↗", destination: url)
+                        .font(.system(size: 12.5, weight: .medium))
+                }
+                Spacer()
+                Button("Continue", action: onContinue)
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+            }
+            .padding(.top, 6)
+        }
+        .padding(24)
+        .frame(width: 460)
+    }
+}
+#endif
+
+extension Notification.Name {
+    static let jbNewCodingAgent = Notification.Name("jbNewCodingAgent")
 }

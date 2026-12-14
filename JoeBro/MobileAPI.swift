@@ -74,18 +74,6 @@ extension APIClient {
         }
     }
 
-    func markInboxRead(_ id: String?) async {
-        _ = try? await sendJSON("api/inbox/read", body: id.map { ["id": $0] } ?? [:])
-    }
-
-    func deleteInbox(ids: [String]) async {
-        _ = try? await sendJSON("api/inbox/delete", body: ["ids": ids])
-    }
-
-    func clearInbox() async {
-        _ = try? await sendJSON("api/inbox/delete", body: ["all": true])
-    }
-
     // MARK: Phone memory (Muse files)
 
     func museFiles() async throws -> [String] {
@@ -117,9 +105,6 @@ extension APIClient {
         return r.tasks
     }
 
-    func createStarterTask(_ id: String) async throws {
-        try await sendJSON("api/tasks/starters", body: ["id": id])
-    }
 }
 
 struct InboxItem: Identifiable, Hashable {

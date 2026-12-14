@@ -197,16 +197,6 @@ def artifact_info(artifact_id):
     return _ref(_record(artifact_id))
 
 
-def list_artifacts(limit=30):
-    if not isinstance(limit, int) or not 1 <= limit <= 100:
-        raise ArtifactError("limit must be 1 to 100")
-    result = []
-    for p in sorted(store_root().glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]:
-        try:
-            result.append(_ref(_record(p.stem)))
-        except ArtifactError:
-            continue
-    return {"artifacts": result, "count": len(result)}
 
 
 def _checked_relative(path, what):

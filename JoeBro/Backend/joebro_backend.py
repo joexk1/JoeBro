@@ -36,6 +36,7 @@ from jb_plugins import PluginsMixin, PluginError
 from jb_nightshift import NightShiftMixin
 import jb_nightshift
 import jb_sharedmem
+import jb_live_voice
 import jb_ext
 import traceback
 import gzip
@@ -45,9 +46,31 @@ jb_ext.load()      # private add-ons, if any: after the core modules, before Han
 
 
 # Prefs that must never leave the process in clear — see the /api/prefs handler.
-SECRET_PREFS = {"bot_token"}
+SECRET_PREFS = {"caldav_password", "live_api_key"}
 SECRET_MASK = "••••••••"
 _AUTH_FAILS = {"n": 0}      # a count in memory only: how many bad tokens this run has seen
+
+
+_RESTART_PENDING = []
+
+
+def restart_when_idle():
+    """Deploys: exit (systemd restarts us) once no JoeBro-run agent is mid-turn for a few seconds, so a
+    restart never cuts a turn off. Idle agents go dormant and come back on their next message."""
+    import threading, jb_adapters
+    if _RESTART_PENDING:
+        return {"ok": True, "pending": True}
+    _RESTART_PENDING.append(time.time())
+
+    def wait():
+        calm = 0
+        while calm < 3:
+            time.sleep(2)
+            busy = [s for s in list(jb_adapters.ADAPTERS._sessions.values()) if s.busy]
+            calm = 0 if busy else calm + 1
+        os._exit(75)            # non-zero: Restart=on-failure brings us back
+    threading.Thread(target=wait, daemon=True).start()
+    return {"ok": True, "pending": True}
 
 
 class Handler(*jb_ext.mixins(), PersonalUpdatesMixin, BriefingMixin, AutonomyMixin, SpendMixin, ReachMixin, PromptMixin, ChatMixin, ToolsMixin, EmailMixin, DocsMixin, CalendarMixin, ModelsMixin,
@@ -202,7 +225,7 @@ class Handler(*jb_ext.mixins(), PersonalUpdatesMixin, BriefingMixin, AutonomyMix
         if jb_ext.route(self, "GET", path, self._query()):
             return
         path = self._path().path          # an extension may have rewritten an alias to its canonical route
-        if jb_sharedmem.route(self, "GET", path, self._query()) or jb_nightshift.route(self, "GET", path, self._query()):
+        if jb_sharedmem.route(self, "GET", path, self._query()) or jb_nightshift.route(self, "GET", path, self._query()) or jb_live_voice.route(self, "GET", path, self._query()):
             return
         q = self._query()
         if path in ("/api/ping", "/api/health"):
@@ -270,6 +293,39 @@ class Handler(*jb_ext.mixins(), PersonalUpdatesMixin, BriefingMixin, AutonomyMix
             return self.json({"ok": True, "nodes": self.coding_nodes()})
         if path == "/api/coding-agents/capabilities":
             return self.json(self.coding_capabilities())
+        if path == "/api/harness-auth":       # sign-in state of each harness on this machine (T3 provider auth)
+            import jb_auth
+            return self.json({"ok": True, "harnesses": jb_auth.status_all(force=(q.get("refresh") or "") in ("1", "true"))})
+        if path.startswith("/api/harness-auth/") and path.endswith("/flow"):
+            import jb_auth
+            return self.json({"ok": True, "flow": jb_auth.flow_state(path.split("/")[3])})
+        if path == "/api/substrate/status":
+            return self.json(self.substrate_status())
+        if path == "/api/events/stream":
+            import jb_stream
+            agent_filter = str(q.get("agent_id") or "").strip() or None
+            sub = jb_stream.BUS.subscribe(agent_id=agent_filter)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            try:
+                self.wfile.write(b": connected\n\n")
+                self.wfile.flush()
+                while True:
+                    try:
+                        chunk = sub[0].get(timeout=15.0)
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                    except Exception:
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+            except Exception:
+                pass
+            finally:
+                jb_stream.BUS.unsubscribe(sub)
+            return
         if path == "/api/coding-agents/inbox":
             return self.json(self.coding_inbox_pull(q))
         if path.startswith("/api/coding-agents/") and path.endswith("/screen"):
@@ -284,8 +340,12 @@ class Handler(*jb_ext.mixins(), PersonalUpdatesMixin, BriefingMixin, AutonomyMix
         if path == "/api/personal/health":
             return self.json({"ok": True, "summary": self.health_summary(int(q.get("days") or 14)),
                               "days": self.health_rows(int(q.get("days") or 14))})
-        if path.startswith("/api/agents/code:"):
-            rec = self.coding_agent_detail(urllib.parse.unquote(path[len("/api/agents/"):].strip("/")))
+        if path.startswith("/api/agents/") and urllib.parse.unquote(path[len("/api/agents/"):]).startswith("code:"):
+            try:
+                tail = max(0, int(q.get("tail") or 0))
+            except ValueError:
+                tail = 0
+            rec = self.coding_agent_detail(urllib.parse.unquote(path[len("/api/agents/"):].strip("/")), tail=tail)
             return self.json({"ok": True, "agent": rec} if rec else {"ok": False, "detail": "no such agent"}, 200 if rec else 404)
         # Exact match above, so this only catches /api/agents/<id>: the detail
         # view, with the FULL result text and the session_id to open its transcript.
@@ -310,7 +370,7 @@ class Handler(*jb_ext.mixins(), PersonalUpdatesMixin, BriefingMixin, AutonomyMix
                 return self.json({"detail": "folder browsing from the phone is off"}, 403)
             return self.browse_host(q)
         if path == "/api/sessions":
-            # bot_tg_* are the Telegram bot's own per-chat sessions and ptask_* the phone
+            # bot_tg_* are old Telegram bot sessions (Telegram is gone; rows may remain) and ptask_* the phone
             # agent's silent task runs: never shown in the sidebar. The phone chat
             # itself is hidden unless the user asked to see it (show_phone_session).
             show_phone = str(self.pref("show_phone_session")).lower() in ("1", "true", "yes", "on")
@@ -391,7 +451,7 @@ class Handler(*jb_ext.mixins(), PersonalUpdatesMixin, BriefingMixin, AutonomyMix
             ep_id = path.split("/")[-2]
             return self.json(self.endpoint_models(ep_id))
         if path == "/api/prefs":
-            # Prefs is a bulk dump, so it also carried the Telegram bot token and
+            # Prefs is a bulk dump, so it could carry secrets such as
             # the CalDAV password in clear. Hand back a mask instead: the UI only
             # needs to show that a secret is set, and PUT ignores the mask so a
             # form that round-trips it can't wipe the real value.
@@ -518,7 +578,7 @@ class Handler(*jb_ext.mixins(), PersonalUpdatesMixin, BriefingMixin, AutonomyMix
         if jb_ext.route(self, "POST", path, self._query()):
             return
         path = self._path().path          # an extension may have rewritten an alias to its canonical route
-        if jb_sharedmem.route(self, "POST", path, self._query()) or jb_nightshift.route(self, "POST", path, self._query()):
+        if jb_sharedmem.route(self, "POST", path, self._query()) or jb_nightshift.route(self, "POST", path, self._query()) or jb_live_voice.route(self, "POST", path, self._query()):
             return
         if path == "/api/mobile/enable":
             out, code = self.mobile_enable(self._json_body() or {})
@@ -925,7 +985,7 @@ class Handler(*jb_ext.mixins(), PersonalUpdatesMixin, BriefingMixin, AutonomyMix
                 return self.json(self.plugin_call(ident, b.get("tool"), b.get("arguments") or {}))
             except (PluginError, ValueError) as exc:
                 return self.json({"ok": False, "detail": str(exc)}, 400)
-        if path.startswith("/api/coding-agents/") and path.rsplit("/", 1)[-1] in ("send", "keys", "reconcile", "decide", "answer", "model", "stop", "end", "close", "resize") \
+        if path.startswith("/api/coding-agents/") and path.rsplit("/", 1)[-1] in ("send", "keys", "reconcile", "decide", "answer", "model", "stop", "end", "close", "resize", "pin", "delete", "read", "permission", "effort", "steer", "reorder-pins") \
                 or path == "/api/coding-agents/launch":
             try:
                 b = self._json_body() or {}
@@ -933,15 +993,30 @@ class Handler(*jb_ext.mixins(), PersonalUpdatesMixin, BriefingMixin, AutonomyMix
                     return self.json(self.coding_launch(b.get("host"), b.get("harness"), b.get("cwd") or "", b.get("prompt") or ""))
                 if path.endswith("/reconcile"):
                     return self.json(self.coding_reconcile_open())
+                if path.endswith("/reorder-pins"):
+                    return self.json(self.coding_reorder_pins(b.get("ids")))
                 aid = urllib.parse.unquote(path.split("/")[3])
+                if path.endswith("/pin"):
+                    return self.json(self.coding_pin(aid, bool(b.get("pinned", True))))
+                if path.endswith("/delete"):
+                    return self.json(self.coding_delete(aid, end=bool(b.get("end"))))
+                if path.endswith("/read"):
+                    return self.json(self.coding_mark_read(aid))
                 if path.endswith("/send"):
-                    return self.json(self.coding_send(aid, b.get("text"), b.get("sender") or "joebro", b.get("mode") or "auto"))
+                    return self.json(self.coding_send(aid, b.get("text"), b.get("sender") or "joebro", b.get("mode") or "auto",
+                                                      images=b.get("images"), message_id=b.get("message_id")))
                 if path.endswith("/decide"):
                     return self.json(self.coding_decide(aid, b.get("decision")))
                 if path.endswith("/answer"):
                     return self.json(self.coding_answer(aid, b.get("key"), b.get("text")))
                 if path.endswith("/model"):
                     return self.json(self.coding_set_model(aid, b.get("model")))
+                if path.endswith("/permission"):
+                    return self.json(self.coding_set_permission(aid, b.get("mode")))
+                if path.endswith("/steer"):
+                    return self.json(self.coding_steer(aid))
+                if path.endswith("/effort"):
+                    return self.json(self.coding_set_effort(aid, b.get("level")))
                 if path.endswith("/stop"):
                     out, code = self.coding_cancel(aid)
                     return self.json(out, code)
@@ -953,6 +1028,29 @@ class Handler(*jb_ext.mixins(), PersonalUpdatesMixin, BriefingMixin, AutonomyMix
                 return self.json(self.coding_keys(aid, b.get("keys")))
             except ValueError as exc:
                 return self.json({"ok": False, "detail": str(exc)}, 400)
+        if path.startswith("/api/harness-auth/") and path.rsplit("/", 1)[-1] in ("login", "code", "cancel", "logout"):
+            import jb_auth
+            try:
+                b = self._json_body() or {}
+                harness, action = path.split("/")[3], path.rsplit("/", 1)[-1]
+                if action == "login":
+                    return self.json({"ok": True, "flow": jb_auth.start(harness, str(b.get("mode") or "browser"))})
+                if action == "code":
+                    return self.json({"ok": True, "flow": jb_auth.submit_code(harness, b.get("code"))})
+                if action == "cancel":
+                    return self.json({"ok": True, "flow": jb_auth.cancel(harness)})
+                return self.json(jb_auth.logout(harness))
+            except ValueError as exc:
+                return self.json({"ok": False, "detail": str(exc)}, 400)
+        if path == "/api/coding-agents/handover":  # T3 context handoff: same workspace, another harness, new tab
+            try:
+                b = self._json_body() or {}
+                if getattr(self.server, "is_lan", False) and str(self.pref("mobile_allow_full")).lower() not in ("1", "true", "yes", "on"):
+                    if str(b.get("permission") or "").lower() == "full":
+                        b["permission"] = "edits"
+                return self.json(self.coding_handover(b))
+            except ValueError as exc:
+                return self.json({"ok": False, "detail": str(exc)}, 400)
         if path == "/api/coding-agents/start":     # start or resume a coding agent: native PTY on this Mac, or remote node
             try:
                 b = self._json_body() or {}
@@ -962,8 +1060,11 @@ class Handler(*jb_ext.mixins(), PersonalUpdatesMixin, BriefingMixin, AutonomyMix
                 req_host = str(b.get("host") or "").strip().lower()
                 local_host = self._local_host_slug()
                 repo_path = os.path.expanduser(str(b.get("repo") or b.get("cwd") or "").strip())
-                is_local = (not req_host or req_host in (local_host, "mac", "local", "this-mac"))
-                use_pty = is_local and (not repo_path or os.path.isdir(repo_path)) and str(b.get("backend") or "") != "node"
+                import jb_adapters
+                # Structured (T3-style) whenever we can reach the harness: here, or over SSH on its own machine.
+                is_local = (not req_host or req_host in (local_host, "local", "this-mac"))
+                reachable = is_local or req_host in jb_adapters.SSH_HOSTS
+                use_pty = reachable and str(b.get("backend") or "") != "node" and (not is_local or not repo_path or os.path.isdir(repo_path))
                 if use_pty:
                     return self.json(self.coding_start_pty(b))
                 msg = self.start_coding_session_tool(b)
@@ -971,12 +1072,16 @@ class Handler(*jb_ext.mixins(), PersonalUpdatesMixin, BriefingMixin, AutonomyMix
                 return self.json({"ok": ok, "detail": msg, "started": msg.startswith(("Started", "Resumed"))}, 200 if ok else 400)
             except (ValueError, TypeError, OSError) as exc:
                 return self.json({"ok": False, "detail": str(exc)}, 400)
-        if path in ("/api/coding-agents/event", "/api/coding-agents/ping", "/api/proactive", "/api/shopping",
+        if path in ("/api/coding-agents/event", "/api/admin/restart-when-idle", "/api/usage", "/api/coding-agents/ping", "/api/proactive", "/api/shopping",
                     "/api/personal/health") or path.startswith(("/api/proactive/undo/", "/api/proactive/approve/")):
             try:
                 b = self._json_body() or {}
+                if path == "/api/usage":   # plan limits / context pushed by terminal harnesses (Claude statusline tap)
+                    return self.json(self.coding_usage(b))
                 if path == "/api/coding-agents/event":
                     return self.json(self.coding_event(b))
+                if path == "/api/admin/restart-when-idle":
+                    return self.json(restart_when_idle())
                 if path == "/api/coding-agents/ping":
                     return self.json(self.coding_ping(b))
                 if path == "/api/proactive":
@@ -1252,6 +1357,8 @@ def main():
         ensure_tables(server.store)
         server.store.exec("UPDATE personal_reply_jobs SET status='failed',error='Interrupted by backend restart; open chat to continue' WHERE status='running'")
         server.store.exec("UPDATE scheduled_runs SET status='failed',error='Interrupted by backend restart; not replayed automatically' WHERE status='running'")
+        # Telegram is gone from Lean: drop the old bot's stored token and settings.
+        server.store.exec("DELETE FROM prefs WHERE key IN ('bot_token','bot_enabled','bot_allowed_ids','bot_push_chat_id','bot_ask_permissions')")
         _boot.ptask_seed()
     except Exception as exc:
         print("boot reconcile failed:", exc, flush=True)
@@ -1286,8 +1393,6 @@ def main():
             print("Phone listener NOT started:", exc, flush=True)
     else:
         start_lan_if_enabled(Handler, server.store)   # only if the user left it on
-    from jb_telegram import telegram_bot_loop
-    threading.Thread(target=telegram_bot_loop, args=(server,), daemon=True).start()
     # Boot the local searxng meta-search alongside the app (best-effort).
     def _boot_searxng():
         h = Handler.__new__(Handler); h.server = server

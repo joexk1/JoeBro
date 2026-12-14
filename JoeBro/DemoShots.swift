@@ -24,6 +24,7 @@ import WebKit
 
     private static func mainWindow() -> NSWindow? {
         NSApp.windows.first { $0.isVisible && $0.contentView != nil && $0.canBecomeMain }
+            ?? NSApp.windows.first { $0.contentView != nil && $0.canBecomeMain }
     }
 
     private static func webViews(in v: NSView) -> [WKWebView] {
@@ -76,91 +77,139 @@ import WebKit
         for _ in 0..<150 where FileManager.default.fileExists(atPath: pending) { await wait(0.2) }
     }
 
-    /// A look: appearance + accent + background. Default set covers every kind.
-    private struct Look { let mode: String, palette: String, backdrop: String, scene: String
-        var name: String { "\(mode)-\(backdrop == "scene" ? scene : backdrop)-\(palette)" } }
+    /// Looks for the production README shots: solid colour backdrop, light and dark.
+    /// "light", "dark" or "dark:cobalt" (appearance, optional palette).
+    private struct Look { let mode: String; let palette: String?
+        var name: String { palette.map { "\(mode)-\($0)" } ?? mode } }
     private static var looks: [Look] {
-        let raw = option("-JoeBroShotsLooks")
-            ?? "dark:auto:scene:misty-forest,light:auto:scene:alpine-dawn,dark:ember:palette:-,light:cobalt:palette:-,dark:violet:scene:tokyo-rain,light:moss:scene:cloud-sea,dark:mono:palette:-,dark:auto:scene:aurora-fjord"
-        return raw.split(separator: ",").compactMap { l in
-            let f = l.split(separator: ":").map(String.init)
-            return f.count == 4 ? Look(mode: f[0], palette: f[1], backdrop: f[2], scene: f[3]) : nil
+        if ProcessInfo.processInfo.arguments.contains("-JoeBroShotsSkipMain") { return [] }
+        return (option("-JoeBroShotsLooks") ?? "light,dark").split(separator: ",").map {
+            let f = $0.split(separator: ":").map(String.init)
+            return Look(mode: f[0], palette: f.count > 1 ? f[1] : nil)
         }
     }
 
-    static func run(store: AppStore) async {
+    /// `-JoeBroShotsOpenTools`: tool rows start expanded (Bash output, Edit diffs).
+    static var expandTools: Bool { ProcessInfo.processInfo.arguments.contains("-JoeBroShotsOpenTools") }
+
+    /// Truly headless offscreen capture: never activates the app, never brings a window on screen.
+    private static func shootActive(_ w: NSWindow, _ path: String) async {
+        await wait(0.35)
+        await shoot(w, path)
+    }
+
+    private static var started = false
+
+    static func runHeadless(store: AppStore) async {
+        guard !started, let dir else { return }
+        started = true
+        NSApp.setActivationPolicy(.prohibited)
+        FileHandle.standardError.write(Data("DemoShots: runHeadless start dir=\(dir) windows=\(NSApp.windows.count)\n".utf8))
+        await store.bootstrap()
+        let host = NSHostingController(
+            rootView: RootView()
+                .environment(store)
+                .environment(GlassSettings.shared)
+                .font(.jbBody)
+                .tint(JB.accent)
+                .frame(width: 1360, height: 860)
+        )
+        let w = NSWindow(
+            contentRect: NSRect(x: -5000, y: -5000, width: 1360, height: 860),
+            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        w.titleVisibility = .hidden
+        w.titlebarAppearsTransparent = true
+        w.contentViewController = host
+        w.setContentSize(NSSize(width: 1360, height: 860))
+        w.setFrameOrigin(NSPoint(x: -5000, y: -5000))
+        w.orderBack(nil)
+        // Hide any default WindowGroup window offscreen too
+        for existing in NSApp.windows where existing !== w {
+            existing.orderOut(nil)
+        }
+        await run(store: store, explicitWindow: w)
+    }
+
+    static func run(store: AppStore, explicitWindow: NSWindow? = nil) async {
         guard let dir else { return }
+        FileHandle.standardError.write(Data("DemoShots: start dir=\(dir) windows=\(NSApp.windows.count)\n".utf8))
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        NSApp.activate(ignoringOtherApps: true)
-        // Launched over SSH, the first window only appears once the app gets a reopen (jbshots.sh sends one).
-        var found: NSWindow?
-        for _ in 0..<60 where found == nil { await wait(0.5); found = mainWindow() }
-        guard let window = found else { print("DemoShots: no window"); exit(1) }
-        await wait(1.5)
-        window.aspectRatio = NSSize(width: 1440, height: 900)
+        var found: NSWindow? = explicitWindow
+        for _ in 0..<20 where found == nil { await wait(0.3); found = mainWindow() }
+        guard let window = found else { FileHandle.standardError.write(Data("DemoShots: no window (count=\(NSApp.windows.count))\n".utf8)); exit(1) }
+        await wait(1.0)
         window.contentMinSize = NSSize(width: 100, height: 100)
-        window.setContentSize(NSSize(width: 1440, height: 900))
-        window.center()
-        await wait(1.5)
+        let screen = NSScreen.screens.first { $0.backingScaleFactor >= 2 } ?? NSScreen.main
+        if explicitWindow != nil {
+            window.setContentSize(NSSize(width: 1360, height: 860))
+            window.setFrameOrigin(NSPoint(x: -5000, y: -5000))
+            await wait(0.5)
+        }
+        print("DemoShots: window \(window.frame.size) content \(window.contentView?.bounds.size ?? .zero)")
         let only = option("-JoeBroShotsOnly").map { Set($0.split(separator: ",").map(String.init)) }
         let ap = JBAppearance.shared
-        for (li, look) in looks.enumerated() {
+        let nav = AgentNav.shared
+        let basePalette = ap.palette
+        for look in looks {
             NSApp.appearance = NSAppearance(named: look.mode == "dark" ? .darkAqua : .aqua)
-            if look.backdrop == "scene" { ap.sceneID = look.scene; ap.backdrop = .scene; ap.solidity = 0.72 }
-            else { ap.backdrop = .palette; ap.solidity = 1 }
-            if let p = JBPalette(rawValue: look.palette) { ap.palette = p }
-            await wait(look.backdrop == "scene" ? 4 : 1.5)
-            let full = li < (Int(option("-JoeBroShotsFull") ?? "") ?? 2)   // how many looks get every screen
+            ap.backdrop = .palette; ap.solidity = 1
+            ap.palette = look.palette.flatMap({ JBPalette(rawValue: $0) }) ?? basePalette
+            await wait(1.5)
             func snap(_ name: String, settle: Double = 2.2) async {
                 if let only, !only.contains(name) { return }
+
                 await wait(settle)
-                await shoot(window, "\(dir)/mac_\(name)_\(look.name).png")
+                FileHandle.standardError.write(Data("DemoShots active=\(NSApp.isActive) key=\(window.isKeyWindow) \(name) \(look.name)\n".utf8))
+                await shootActive(window, "\(dir)/mac-\(name)-\(look.name).png")
             }
-            store.activeTab = .chat
-            AgentNav.shared.close()
-            if let first = store.sessions.first { store.select(first.id); await wait(1.5); await snap("chat") }
-            // A coding agent as a chat (Claude Code / Codex / OpenCode under one roof).
-            await AgentNav.shared.refresh()
-            // The one waiting on you: its question card shows answering an agent right in the chat.
-            if let agent = AgentNav.shared.runs.first(where: { $0.status == "waiting" })
-                ?? AgentNav.shared.runs.first(where: { $0.live }) ?? AgentNav.shared.runs.first {
-                AgentNav.shared.open(agent.id); await snap("coding-agent", settle: 3)
-                AgentNav.shared.close()
-            }
-            if full {
-                store.newChat(); await snap("chat-empty")
-                if let first = store.sessions.first {
-                    store.select(first.id); await wait(1)
-                    NotificationCenter.default.post(name: .chatFillComposer, object: "/")
-                    await snap("slash")
-                    NotificationCenter.default.post(name: .chatFillComposer, object: "")
-                }
-                store.openDocumentByID("d1"); await snap("editor", settle: 3); store.editorVisible = false
-            }
-            let tabs: [(String, WorkspaceTab, Bool)] = [
-                ("agents", .agents, true), ("memory", .memory, true), ("night-shift", .nightShift, full),
-                ("calendar", .calendar, full), ("skills", .skills, full), ("tools", .tools, full),
-                ("notifications", .inbox, full), ("tasks", .tasks, full), ("research", .research, full),
-            ]
-            for (name, tab, on) in tabs where on { store.activeTab = tab; await snap(name) }
-            if full {
-                store.activeTab = .chat
-                await wait(1)
-                NotificationCenter.default.post(name: .jbOpenPalette, object: nil)
-                await snap("palette")
-                NotificationCenter.default.post(name: .jbOpenPalette, object: nil)
-            }
+            await nav.refresh()
+            // Personal Agent: the one thread shared with the phone.
+            nav.close(); store.select(personalSessionID); await snap("personal-agent", settle: 3)
+            // Live Voice overlay with Living ASCII orb.
+            NotificationCenter.default.post(name: Notification.Name("jbDemoLiveVoice"), object: true)
+            await snap("live-voice", settle: 1.5)
+            NotificationCenter.default.post(name: Notification.Name("jbDemoLiveVoice"), object: false)
+            await wait(0.5)
+            // The running agent: prose between tool groups, queue, effort / permission / context / usage ring.
+            nav.open("wx1"); await snap("agent-thread", settle: 3.5)
+            // Done and unread (green tick), rate limited (red !).
+            nav.open("bs1"); await snap("agent-done", settle: 3)
+            nav.open("bs2"); await snap("agent-limited", settle: 3)
+            // Terminal-style split: three agents side by side, the middle one focused.
+            nav.close(); nav.open("wx1"); nav.split("bs1"); nav.split("bs2"); nav.focus = 1
+            await snap("split", settle: 4)
+            nav.close(); store.select(personalSessionID)
+            await wait(0.4)
         }
-        // Settings (separate window): appearance tab.
-        NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-        await wait(2)
-        if let settings = NSApp.windows.first(where: { $0.isVisible && $0 !== window && $0.contentView != nil && $0.title.lowercased().contains("setting") }) ?? NSApp.windows.last(where: { $0 !== window && $0.isVisible }) {
-            for mode in ["dark", "light"] {
-                NSApp.appearance = NSAppearance(named: mode == "dark" ? .darkAqua : .aqua)
-                await wait(1.5)
-                await shoot(settings, "\(dir)/mac_settings_\(mode).png")
-            }
+        // Settings (offscreen window): `-JoeBroSettingsSection <case>` picks the tab.
+        let sw = NSWindow(
+            contentRect: NSRect(x: -5000, y: -5000, width: 860, height: 640),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        sw.title = "Settings"
+        sw.contentViewController = NSHostingController(
+            rootView: SettingsView()
+                .environment(store)
+                .environment(GlassSettings.shared)
+                .font(.jbBody)
+                .tint(JB.accent)
+                .frame(width: 860, height: 640)
+        )
+        sw.setContentSize(NSSize(width: 860, height: 640))
+        sw.setFrameOrigin(NSPoint(x: -5000, y: -5000))
+        sw.orderBack(nil)
+        let sec = option("-JoeBroSettingsSection") ?? "general"
+        for mode in ["dark"] {
+            NSApp.appearance = NSAppearance(named: mode == "dark" ? .darkAqua : .aqua)
+            await wait(0.8)
+            await shootActive(sw, "\(dir)/mac-settings-\(sec)-\(mode).png")
         }
+        ap.palette = basePalette
         print("DemoShots: done")
         exit(0)
     }

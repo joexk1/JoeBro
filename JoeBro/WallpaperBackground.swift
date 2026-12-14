@@ -44,7 +44,8 @@ struct WallpaperBackground: View {
                         // Tone the photo toward the app ground (dark: down, light: up) so ink always reads on it.
                         .overlay(JB.bg.opacity(scheme == .dark ? 0.38 : 0.30))
                 } else {
-                    JBDitherBackdrop(palette: JBAppearance.shared.palette)
+                    // ponytail: Lean is solid colour only — no dither/pattern backdrops.
+                    JB.bg
                 }
             }
         }

@@ -6,16 +6,6 @@ extension Notification.Name {
     static let jbToggleSidebar = Notification.Name("jbToggleSidebar")
 }
 
-/// The panel order behind ⌘1–9 and the palette.
-enum JBPanelOrder {
-    static let jumpTabs: [WorkspaceTab] = [.chat, .email, .calendar, .memory, .agents, .nightShift, .tasks, .skills, .tools]
-    static let paletteTabs: [WorkspaceTab] = jumpTabs + [.notes, .research, .inbox, .aiCheck]
-
-    static func shortcut(for tab: WorkspaceTab) -> String? {
-        jumpTabs.firstIndex(of: tab).map { "⌘\($0 + 1)" }
-    }
-}
-
 private struct PaletteItem: Identifiable {
     enum Kind { case chat, panel, action }
     let id: String
@@ -36,23 +26,25 @@ struct CommandPalette: View {
     @State private var selected = 0
     @FocusState private var focused: Bool
 
+    /// T3-style: your threads (the Personal Agent and every agent) plus a few actions. Lean has no other panels.
     private var items: [PaletteItem] {
         let close = { isPresented = false }
-        var chats: [PaletteItem] = store.sessions.prefix(40).map { s in
-            PaletteItem(id: "chat-" + s.id, title: s.name, icon: "bubble.left", meta: nil, kind: .chat) {
-                close(); store.select(s.id)
+        let nav = AgentNav.shared
+        let personal = PaletteItem(id: "personal", title: "Personal Agent", icon: "face.smiling", meta: "agent", kind: .chat) {
+            close(); nav.close(); store.select(personalSessionID); store.activeTab = .chat
+        }
+        var agents: [PaletteItem] = nav.runs.filter { $0.kind != "subagent" }.prefix(40).map { r in
+            let title = r.taskTitle.isEmpty ? r.title : r.taskTitle
+            let folder = (r.cwd as NSString).lastPathComponent
+            return PaletteItem(id: "agent-" + r.id, title: title.isEmpty ? "Agent" : title, icon: "terminal",
+                               meta: folder.isEmpty ? nil : folder, kind: .chat) {
+                close(); store.activeTab = .chat; nav.open(r.id)
             }
         }
-        if query.isEmpty { chats = Array(chats.prefix(6)) }
-        let panels: [PaletteItem] = JBPanelOrder.paletteTabs.map { tab in
-            PaletteItem(id: "tab-" + tab.rawValue, title: tab.title, icon: tab.icon,
-                        kbd: JBPanelOrder.shortcut(for: tab), kind: .panel) {
-                close(); store.activeTab = tab
-            }
-        }
+        if query.isEmpty { agents = Array(agents.prefix(8)) }
         let actions: [PaletteItem] = [
-            PaletteItem(id: "new", title: "New chat", icon: "plus", kbd: "⌘N", kind: .action) {
-                close(); store.newChat()
+            PaletteItem(id: "new", title: "New agent", icon: "plus", kbd: "⌘N", kind: .action) {
+                close(); NotificationCenter.default.post(name: .jbNewCodingAgent, object: nil)
             },
             PaletteItem(id: "settings", title: "Settings", icon: "gearshape", kbd: "⌘,", kind: .action) {
                 close(); NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
@@ -61,10 +53,10 @@ struct CommandPalette: View {
                 close(); toggleSidebar()
             },
         ]
-        if query.isEmpty { return chats + actions + panels }
-        let all = chats + panels + actions
+        let all = [personal] + agents + actions
+        if query.isEmpty { return all }
         return all.compactMap { item -> (PaletteItem, Int)? in
-            Self.score(query, item.title).map { (item, $0) }
+            Self.score(query, item.title + " " + (item.meta ?? "")).map { (item, $0) }
         }
         .sorted { $0.1 > $1.1 }
         .map(\.0)
@@ -91,7 +83,7 @@ struct CommandPalette: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(JB.ink3)
-                TextField("Jump to a panel or chat", text: $query)
+                TextField("Jump to an agent or action", text: $query)
                     .textFieldStyle(.plain)
                     .font(.jb(15))
                     .focused($focused)
@@ -144,7 +136,7 @@ struct CommandPalette: View {
                 .lineLimit(1)
             Spacer(minLength: 8)
             if let kbd = item.kbd { JBKbd(kbd) }
-            else if item.kind == .chat { Text("chat").font(.jb(10.5)).foregroundStyle(JB.ink3) }
+            else if item.kind == .chat, let meta = item.meta { Text(meta).font(.jb(10.5)).foregroundStyle(JB.ink3).lineLimit(1) }
         }
         .padding(.horizontal, 10)
         .frame(height: 32)

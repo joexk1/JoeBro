@@ -50,8 +50,6 @@ def agent_desktop_bin():
 class DesktopUseMixin:
     _DESKTOP_REFS = {}   # snapshot id -> app it came from (for the blocked-app gate)
 
-    def desktop_use_available(self):
-        return agent_desktop_bin() is not None
 
     def desktop_use_argv(self, args, blocked=(), binary=None):
         """Validated agent-desktop argv. Blocked apps can't be launched, snapshotted,

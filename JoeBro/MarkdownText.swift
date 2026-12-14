@@ -204,7 +204,7 @@ struct MarkdownText: View {
                 }
             }
         }
-        .font(document ? .jb(15) : nil)
+        .font(.jbProse(document ? 15 : 14.5))   // replies set no font of their own: without this they fell back to the system font
         .tint(JB.accent)
         .textSelection(.enabled)
     }
@@ -299,7 +299,7 @@ struct MarkdownText: View {
     private func headingFont(_ level: Int) -> Font {
         let sizes: [CGFloat] = document ? [28, 22, 18, 15.5] : [21, 17.5, 15.5, 14.5]
         let size = sizes[min(level, 4) - 1]
-        return .jb(size, level <= 3 ? .semibold : .medium)
+        return .jbProse(size, level <= 3 ? .semibold : .medium)
     }
 
     private static func isNumeric(_ s: String) -> Bool {

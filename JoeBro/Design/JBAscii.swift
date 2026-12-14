@@ -12,6 +12,99 @@ import AppKit
 import UIKit
 #endif
 
+// MARK: - Core Animation host
+
+/// Perpetual motion runs as Core Animation in the render server, NOT as SwiftUI animations: SwiftUI steps a
+/// `repeatForever` / `TimelineView` on the main thread every frame and re-lays out the window, which held an idle
+/// app with a few live agents at ~30% CPU. `build` runs only when the size, colours or `key` change.
+private struct JBLayerAnimation: View {
+    var key: String
+    var build: (CALayer, CGSize) -> Void
+    @Environment(\.colorScheme) private var scheme
+    var body: some View { Host(key: key + "|\(scheme)", build: build) }
+
+    #if os(macOS)
+    struct Host: NSViewRepresentable {
+        var key: String; var build: (CALayer, CGSize) -> Void
+        func makeNSView(context: Context) -> V { V() }
+        func updateNSView(_ v: V, context: Context) { v.build = build; v.key = key; v.needsLayout = true }
+        final class V: NSView {
+            var build: ((CALayer, CGSize) -> Void)?; var key = ""; private var built = ""
+            override init(frame: NSRect) { super.init(frame: frame); wantsLayer = true }
+            required init?(coder: NSCoder) { fatalError() }
+            override var isFlipped: Bool { true }
+            override func hitTest(_ point: NSPoint) -> NSView? { nil }
+            override func layout() {
+                super.layout()
+                let stamp = key + "\(bounds.size)"
+                guard stamp != built, bounds.width > 0, let layer, let build else { return }
+                built = stamp
+                layer.sublayers?.forEach { $0.removeFromSuperlayer() }
+                effectiveAppearance.performAsCurrentDrawingAppearance { build(layer, self.bounds.size) }
+            }
+        }
+    }
+    #else
+    struct Host: UIViewRepresentable {
+        var key: String; var build: (CALayer, CGSize) -> Void
+        func makeUIView(context: Context) -> V { V() }
+        func updateUIView(_ v: V, context: Context) { v.build = build; v.key = key; v.setNeedsLayout() }
+        final class V: UIView {
+            var build: ((CALayer, CGSize) -> Void)?; var key = ""; private var built = ""
+            override init(frame: CGRect) { super.init(frame: frame); isUserInteractionEnabled = false; backgroundColor = .clear }
+            required init?(coder: NSCoder) { fatalError() }
+            override func layoutSubviews() {
+                super.layoutSubviews()
+                let stamp = key + "\(bounds.size)"
+                guard stamp != built, bounds.width > 0, let build else { return }
+                built = stamp
+                layer.sublayers?.forEach { $0.removeFromSuperlayer() }
+                traitCollection.performAsCurrent { build(layer, bounds.size) }
+            }
+        }
+    }
+    #endif
+}
+
+extension Color {
+    /// Resolved for the current appearance (call inside a JBLayerAnimation build).
+    fileprivate var cg: CGColor {
+        #if os(macOS)
+        NSColor(self).cgColor
+        #else
+        UIColor(self).cgColor
+        #endif
+    }
+}
+
+private func forever(_ path: String, from: Any? = nil, to: Any? = nil, duration: Double, autoreverses: Bool = false,
+                     timing: CAMediaTimingFunctionName = .linear) -> CABasicAnimation {
+    let a = CABasicAnimation(keyPath: path)
+    a.fromValue = from; a.toValue = to; a.duration = duration; a.autoreverses = autoreverses
+    a.repeatCount = .infinity; a.timingFunction = CAMediaTimingFunction(name: timing)
+    a.isRemovedOnCompletion = false
+    return a
+}
+
+/// The expanding ring behind a live status dot.
+struct JBPulseRing: View {
+    var color: Color
+    var body: some View {
+        JBLayerAnimation(key: "\(color.jbKey)") { root, sz in
+            let r = CALayer()
+            r.frame = CGRect(origin: .zero, size: sz); r.cornerRadius = sz.width / 2
+            r.backgroundColor = color.opacity(0.35).cg
+            root.addSublayer(r)
+            let g = CAAnimationGroup()
+            g.animations = [forever("transform.scale", from: 1, to: 2.4, duration: 1.6),
+                            forever("opacity", from: 1, to: 0, duration: 1.6)]
+            g.duration = 1.6; g.repeatCount = .infinity; g.isRemovedOnCompletion = false
+            g.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            r.add(g, forKey: "pulse")
+        }
+    }
+}
+
 // MARK: - Spinner
 
 /// A thin rotating arc for anything the agent is doing.
@@ -19,19 +112,71 @@ struct JBSpinner: View {
     var size: CGFloat = 12
     var tint: Color = JB.ink2
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var spin = false
 
     var body: some View {
-        Circle()
-            .trim(from: 0.12, to: 0.78)
-            .stroke(tint, style: StrokeStyle(lineWidth: max(1.3, size * 0.13), lineCap: .round))
-            .frame(width: size, height: size)
-            .rotationEffect(.degrees(spin ? 360 : 0))
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(.linear(duration: 0.8).repeatForever(autoreverses: false)) { spin = true }
-            }
-            .accessibilityLabel("Working")
+        JBLayerAnimation(key: "\(size)\(tint.jbKey)\(reduceMotion)") { root, sz in
+            let arc = CAShapeLayer()
+            arc.frame = CGRect(origin: .zero, size: sz)
+            let w = max(1.3, size * 0.13)
+            arc.path = CGPath(ellipseIn: CGRect(origin: .zero, size: sz).insetBy(dx: w / 2, dy: w / 2), transform: nil)
+            arc.fillColor = nil; arc.strokeColor = tint.cg; arc.lineWidth = w; arc.lineCap = .round
+            arc.strokeStart = 0.12; arc.strokeEnd = 0.78
+            root.addSublayer(arc)
+            if !reduceMotion { arc.add(forever("transform.rotation.z", from: 0, to: 2 * Double.pi, duration: 0.8), forKey: "spin") }
+        }
+        .frame(width: size, height: size)
+        .accessibilityLabel("Working")
+    }
+}
+
+// MARK: - Thinking line
+
+/// The agent is thinking: one line that keeps morphing (three drifting harmonics, faded at both ends).
+/// An 8 s loop of path keyframes, interpolated by the render server.
+struct JBThinkingLine: View {
+    var width: CGFloat = 34
+    var height: CGFloat = 12
+    var tint: Color = JB.live
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    static func path(_ size: CGSize, _ t: Double) -> CGPath {
+        let w = 2 * Double.pi / 8                       // loop period 8 s: every frequency a whole multiple
+        let mid = size.height / 2, amp = size.height * 0.38
+        let p = CGMutablePath()
+        for i in 0...32 {
+            let x = Double(i) / 32
+            let env = sin(.pi * x)
+            let y = sin(x * 6.2 + t * 4 * w) * 0.55
+                + sin(x * 11.3 - t * 3 * w + sin(t * w) * 2) * 0.30
+                + sin(x * 3.1 + t * 2 * w) * 0.25 * sin(t * w)
+            let pt = CGPoint(x: x * size.width, y: mid + y * amp * env)
+            i == 0 ? p.move(to: pt) : p.addLine(to: pt)
+        }
+        return p
+    }
+
+    var body: some View {
+        JBLayerAnimation(key: "\(tint.jbKey)\(reduceMotion)") { root, sz in
+            let line = CAShapeLayer()
+            line.frame = CGRect(origin: .zero, size: sz)
+            line.fillColor = nil; line.strokeColor = CGColor(gray: 0, alpha: 1)
+            line.lineWidth = max(1.2, sz.height * 0.13); line.lineCap = .round; line.lineJoin = .round
+            line.path = Self.path(sz, 0)
+            let grad = CAGradientLayer()
+            grad.frame = line.frame
+            grad.colors = [tint.opacity(0.15).cg, tint.cg, tint.opacity(0.15).cg]
+            grad.startPoint = CGPoint(x: 0, y: 0.5); grad.endPoint = CGPoint(x: 1, y: 0.5)
+            grad.mask = line
+            root.addSublayer(grad)
+            guard !reduceMotion else { return }
+            let frames = 40
+            let k = CAKeyframeAnimation(keyPath: "path")
+            k.values = (0...frames).map { Self.path(sz, Double($0) * 8 / Double(frames)) }
+            k.duration = 8; k.repeatCount = .infinity; k.calculationMode = .linear; k.isRemovedOnCompletion = false
+            line.add(k, forKey: "morph")
+        }
+        .frame(width: width, height: height)
+        .accessibilityLabel("Thinking")
     }
 }
 
@@ -88,17 +233,17 @@ struct JBStreamCursor: View {
     var tint: Color = JB.accent
     var height: CGFloat = 14
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var on = true
     var body: some View {
-        RoundedRectangle(cornerRadius: 1)
-            .fill(tint)
-            .frame(width: height * 0.5, height: height)
-            .opacity(on ? 1 : 0.15)
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) { on = false }
+        JBLayerAnimation(key: "\(tint.jbKey)\(reduceMotion)") { root, sz in
+            let b = CALayer()
+            b.frame = CGRect(origin: .zero, size: sz); b.cornerRadius = 1; b.backgroundColor = tint.cg
+            root.addSublayer(b)
+            if !reduceMotion {
+                b.add(forever("opacity", from: 1, to: 0.15, duration: 0.55, autoreverses: true, timing: .easeInEaseOut), forKey: "blink")
             }
-            .accessibilityHidden(true)
+        }
+        .frame(width: height * 0.5, height: height)
+        .accessibilityHidden(true)
     }
 }
 
@@ -341,4 +486,19 @@ private struct JBAppear: ViewModifier {
 extension View {
     /// Fade-and-rise on first appear. Stagger lists with `delay: Double(index) * 0.03` (cap ~0.3s).
     func jbAppear(delay: Double = 0) -> some View { modifier(JBAppear(delay: delay)) }
+}
+
+extension Color {
+    /// A stable identity for layer-animation keys. "\(color)" of a dynamic colour differs on every render, which
+    /// rebuilt (restarted) the working wave whenever anything nearby re-rendered, e.g. hovering a sidebar row.
+    var jbKey: String {
+        #if os(macOS)
+        guard let c = NSColor(self).usingColorSpace(.sRGB) else { return "?" }
+        #else
+        let c = UIColor(self)
+        #endif
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        c.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return String(format: "%.3f,%.3f,%.3f,%.3f", r, g, b, a)
+    }
 }

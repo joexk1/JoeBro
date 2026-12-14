@@ -11,12 +11,14 @@ struct JBMenu<Content: View, MenuLabel: View>: View {
     private let content: () -> Content
     private let label: () -> MenuLabel
     var openOn: Notification.Name? = nil      // e.g. /model opens the model picker
+    var openFor: String? = nil                // agent ID for a pane's slash commands
     var closesOnPick = true                   // false for panels with sliders (appearance)
     @State private var anchor = JBMenuAnchor()
     @Environment(\.jbMenuLevel) private var level   // nil outside a menu; else the panel's depth
 
-    init(openOn: Notification.Name? = nil, closesOnPick: Bool = true, @ViewBuilder content: @escaping () -> Content, @ViewBuilder label: @escaping () -> MenuLabel) {
+    init(openOn: Notification.Name? = nil, openFor: String? = nil, closesOnPick: Bool = true, @ViewBuilder content: @escaping () -> Content, @ViewBuilder label: @escaping () -> MenuLabel) {
         self.openOn = openOn
+        self.openFor = openFor
         self.closesOnPick = closesOnPick
         self.content = content
         self.label = label
@@ -30,9 +32,18 @@ struct JBMenu<Content: View, MenuLabel: View>: View {
         Button { anchor.closesOnPick = closesOnPick; anchor.toggle { panel } } label: { label().contentShape(Rectangle()) }
             .buttonStyle(.plain)
             .background(JBMenuAnchorView(anchor: anchor))
-            .onReceive(NotificationCenter.default.publisher(for: openOn ?? Notification.Name("JoeBro.never"))) { _ in
+            .onReceive(NotificationCenter.default.publisher(for: openOn ?? Notification.Name("JoeBro.never"))) { note in
+                if let openFor {
+                    // ViewThatFits can measure two versions of a control. Only the mounted one can open.
+                    guard note.object as? String == openFor, let view = anchor.view,
+                          view.window?.isKeyWindow == true, !view.isHiddenOrHasHiddenAncestor,
+                          !view.visibleRect.isEmpty else { return }
+                    JBMenuAnchor.closeAll()
+                }
+                anchor.closesOnPick = closesOnPick
                 anchor.open(at: nil) { panel }
             }
+            .onDisappear { anchor.close() }
     }
 
     /// Inside a menu: a row that opens its submenu on hover (or click), like a system menu.
@@ -353,6 +364,89 @@ private struct JBRightClickCatcher<V: View>: NSViewRepresentable {
         v.onRightClick = { [weak v] e in
             guard let w = v?.window else { return }
             anchor.open(at: w.convertPoint(toScreen: e.locationInWindow), menu)
+        }
+    }
+}
+
+/// JoeBro's dropdown select (replaces native Picker menus): current value + chevron, opens a JBMenu.
+struct JBSelect<T: Hashable>: View {
+    struct Group: Identifiable { var title: String; var items: [(T, String)]; var id: String { title } }
+    @Binding var value: T
+    var groups: [Group]
+    var disabled = false
+
+    init(_ value: Binding<T>, _ items: [(T, String)]) {
+        _value = value; groups = [Group(title: "", items: items)]
+    }
+    init(_ value: Binding<T>, groups: [Group]) {
+        _value = value; self.groups = groups
+    }
+
+    private var current: String {
+        groups.lazy.flatMap(\.items).first { $0.0 == value }?.1 ?? "—"
+    }
+
+    var body: some View {
+        JBMenu {
+            ForEach(groups) { g in
+                if !g.title.isEmpty {
+                    Text(g.title).jbEyebrow().padding(.horizontal, 8).padding(.top, 4)
+                }
+                ForEach(Array(g.items.enumerated()), id: \.offset) { _, item in
+                    Button { value = item.0 } label: {
+                        HStack {
+                            Text(item.1).lineLimit(1)
+                            Spacer(minLength: 12)
+                            if item.0 == value { Image(systemName: "checkmark").font(.jb(10, .semibold)) }
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Text(current).font(.jb(12.5)).foregroundStyle(JB.ink).lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down").font(.jb(9, .semibold)).foregroundStyle(JB.ink3)
+            }
+            .padding(.horizontal, 9).padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: JB.rControl, style: .continuous).fill(JB.raised))
+            .overlay(RoundedRectangle(cornerRadius: JB.rControl, style: .continuous).strokeBorder(JB.line))
+        }
+        .disabled(disabled)
+        .opacity(disabled ? 0.5 : 1)
+    }
+}
+
+/// JoeBro's segmented control (replaces .pickerStyle(.segmented)).
+struct JBSegmented<T: Hashable>: View {
+    @Binding var value: T
+    var items: [(T, String)]
+
+    init(_ value: Binding<T>, _ items: [(T, String)]) { _value = value; self.items = items }
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                let on = item.0 == value
+                Button { withAnimation(JB.snap) { value = item.0 } } label: {
+                    Text(item.1).font(.jb(12, on ? .semibold : .regular))
+                        .foregroundStyle(on ? JB.ink : JB.ink2)
+                        .frame(maxWidth: .infinity).padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: JB.rControl - 2, style: .continuous).fill(on ? JB.surface : .clear))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2)
+        .background(RoundedRectangle(cornerRadius: JB.rControl, style: .continuous).fill(JB.raised))
+    }
+}
+
+extension JBSelect.Group where T == String {
+    /// The backend's model list grouped by endpoint, as select groups.
+    static func models(_ models: [ModelChoice]) -> [JBSelect<String>.Group] {
+        ModelMenuItems.grouped(models).map { g in
+            JBSelect<String>.Group(title: g.endpoint, items: g.models.map { ($0.id, $0.displayWithTag) })
         }
     }
 }
