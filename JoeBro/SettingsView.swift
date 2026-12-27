@@ -467,10 +467,15 @@ struct ModelsSettingsTab: View {
                         endpointRow(ep)
                     }
                 }
-                Button {
-                    showAdd = true
-                } label: {
-                    Label("Add Endpoint…", systemImage: "plus")
+                HStack(alignment: .top, spacing: 10) {
+                    Button {
+                        showAdd = true
+                    } label: {
+                        Label("Add Endpoint…", systemImage: "plus")
+                    }
+                    TraceConnectButton(appName: "JoeBro", isConnected: hasTraceEndpoint) { c in
+                        Task { await saveTrace(c) }
+                    }
                 }
                 if let error {
                     Text(error).font(.jbCaption).foregroundStyle(JB.danger)
@@ -486,6 +491,34 @@ struct ModelsSettingsTab: View {
                 await load()
                 await store.loadModels()
             }
+        }
+    }
+
+    /// The endpoint name the Connect Trace button owns. Reconnecting updates
+    /// it in place, so chats keep pointing at the same endpoint.
+    private static let traceEndpointName = "Trace Engine"
+
+    private var hasTraceEndpoint: Bool {
+        if case .loaded(let list) = endpoints { return list.contains { $0.name == Self.traceEndpointName } }
+        return false
+    }
+
+    /// Saves the connection as the Trace endpoint, updating it in place.
+    private func saveTrace(_ c: TraceConnect.Connection) async {
+        do {
+            let list = try await APIClient.shared.modelEndpoints()
+            if let existing = list.first(where: { $0.name == Self.traceEndpointName }) {
+                try await APIClient.shared.updateModelEndpoint(
+                    id: existing.id, name: Self.traceEndpointName,
+                    baseURL: c.baseURL.absoluteString, apiKey: c.key)
+            } else {
+                try await APIClient.shared.addModelEndpoint(
+                    name: Self.traceEndpointName, baseURL: c.baseURL.absoluteString, apiKey: c.key)
+            }
+            await load()
+            await store.loadModels()
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 

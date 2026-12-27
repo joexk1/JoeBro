@@ -272,6 +272,12 @@ final class APIClient {
         ])
     }
 
+    /// Updates an endpoint in place, so chats that use it keep pointing at it.
+    func updateModelEndpoint(id: String, name: String, baseURL: String, apiKey: String) async throws {
+        _ = try await sendJSON("api/model-endpoints/\(id)", method: "PUT",
+                               body: ["name": name, "base_url": baseURL, "api_key": apiKey])
+    }
+
     func deleteModelEndpoint(id: String) async throws {
         try await sendJSON("api/model-endpoints/\(id)", method: "DELETE")
     }
