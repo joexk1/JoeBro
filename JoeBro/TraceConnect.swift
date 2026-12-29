@@ -78,6 +78,13 @@ public enum TraceConnect {
         throw Failure(message: "Trace Engine isn't installed yet. Install it from yourtraceapp.com/engine, then try again.")
     }
 
+    /// Refuses redirects, so the request never leaves this Mac.
+    private final class StayLocal: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest) async -> URLRequest? { nil }
+    }
+
     static func post(_ port: Int, _ path: String, _ body: [String: String]) async throws -> (Int, [String: Any]) {
         var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
         req.httpMethod = "POST"
@@ -85,7 +92,7 @@ public enum TraceConnect {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await URLSession.shared.data(for: req, delegate: StayLocal())
             let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
             return ((resp as? HTTPURLResponse)?.statusCode ?? 0, json)
         } catch {
